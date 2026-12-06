@@ -9,7 +9,10 @@ use cw_storage_plus::{Item, Map};
 
 use crate::astroport::{AssetInfo, SwapOperation};
 use crate::contract::{execute, instantiate, query, reply};
-use crate::math::{credit_index, index_scale, pending_rewards, shares_for_deposit, split_fee, LUNA_DENOM};
+use crate::math::{
+    credit_index, index_scale, pending_rewards, rewards_from_staking, shares_for_deposit, split_fee,
+    LUNA_DENOM,
+};
 use crate::msg::{ExecuteMsg, InstantiateMsg, QueryMsg, StateResponse, UserResponse};
 use crate::astroport;
 
@@ -230,6 +233,7 @@ fn world_with_period(min_harvest: u128, fee_bps: u16, via_router: bool, unbondin
                 max_spread: Decimal::percent(1),
                 min_harvest: u(min_harvest),
                 unbonding_period: Some(unbonding_period),
+                keeper: alice.to_string(),
             },
             &[],
             "deepstate-vault",
@@ -258,6 +262,18 @@ fn deposit(world: &mut World, user: &Addr, amount: u128) -> AppResponse {
             world.vault.clone(),
             &ExecuteMsg::Deposit {},
             &coins(amount, LUNA_DENOM),
+        )
+        .unwrap()
+}
+
+fn process(world: &mut World, user: &Addr) -> AppResponse {
+    world
+        .app
+        .execute_contract(
+            user.clone(),
+            world.vault.clone(),
+            &ExecuteMsg::ProcessQueue {},
+            &[],
         )
         .unwrap()
 }
@@ -338,6 +354,8 @@ fn deposit_delegates_and_withdraw_respects_unbonding() {
     assert_eq!(user.shares, u(5_000_000));
     assert_eq!(user.deposited_luna, u(5_000_000));
     assert_eq!(state_of(&world).total_delegated, u(5_000_000));
+    // The staking mock does not auto-claim, so a deposit must not invent a reward.
+    assert_eq!(state_of(&world).reward_float, u(0));
 
     world
         .app
@@ -349,7 +367,10 @@ fn deposit_delegates_and_withdraw_respects_unbonding() {
         )
         .unwrap();
     assert_eq!(user_of(&world, &alice).shares, u(3_000_000));
-    assert_eq!(state_of(&world).total_delegated, u(3_000_000));
+    // Still staked until the batch. The chain sees one undelegate, not one per user.
+    assert_eq!(state_of(&world).total_delegated, u(5_000_000));
+    assert_eq!(state_of(&world).queued_luna, u(2_000_000));
+    assert!(user_of(&world, &alice).unbondings.is_empty());
 
     let early = world.app.execute_contract(
         alice.clone(),
@@ -358,6 +379,20 @@ fn deposit_delegates_and_withdraw_respects_unbonding() {
         &[],
     );
     assert!(early.is_err());
+
+    process(&mut world, &alice);
+    assert_eq!(state_of(&world).total_delegated, u(3_000_000));
+    assert_eq!(state_of(&world).queued_luna, u(0));
+    assert_eq!(state_of(&world).reward_float, u(0));
+    assert_eq!(user_of(&world, &alice).unbondings.len(), 1);
+
+    let still_early = world.app.execute_contract(
+        alice.clone(),
+        world.vault.clone(),
+        &ExecuteMsg::WithdrawUnbonded {},
+        &[],
+    );
+    assert!(still_early.is_err());
 
     let before = balance(&world, &alice);
     advance(&mut world, UNBONDING);
@@ -388,7 +423,7 @@ fn harvest_takes_the_fee_swaps_the_rest_and_streams_deepstate() {
         .execute_contract(
             alice.clone(),
             world.vault.clone(),
-            &ExecuteMsg::Harvest {},
+            &ExecuteMsg::Harvest { min_deepstate: u(1) },
             &[],
         )
         .unwrap();
@@ -455,6 +490,7 @@ fn matured_principal_is_reserved_and_not_swapped() {
             &[],
         )
         .unwrap();
+    process(&mut world, &alice);
     advance(&mut world, UNBONDING);
 
     let harvested = world
@@ -462,7 +498,7 @@ fn matured_principal_is_reserved_and_not_swapped() {
         .execute_contract(
             alice.clone(),
             world.vault.clone(),
-            &ExecuteMsg::Harvest {},
+            &ExecuteMsg::Harvest { min_deepstate: u(1) },
             &[],
         )
         .unwrap();
@@ -508,9 +544,11 @@ fn early_released_principal_is_not_sold_and_only_the_owner_is_paid() {
         .unwrap();
     let principal: u128 = attr(&withdrawn, "uluna").parse().unwrap();
     assert!(principal > 0);
+    process(&mut world, &alice);
 
     // Chain unbonding is 120s. The contract clock is 1_000_000s, so the coins
-    // land in the bank while the entry is still immature.
+    // land in the bank while the entry is still immature. Liability starts at
+    // the batch, not at the queue request.
     advance(&mut world, UNBONDING);
     let state = state_of(&world);
     assert_eq!(state.principal_liability, u(principal));
@@ -518,7 +556,7 @@ fn early_released_principal_is_not_sold_and_only_the_owner_is_paid() {
 
     let harvested = world
         .app
-        .execute_contract(alice.clone(), world.vault.clone(), &ExecuteMsg::Harvest {}, &[])
+        .execute_contract(alice.clone(), world.vault.clone(), &ExecuteMsg::Harvest { min_deepstate: u(1) }, &[])
         .unwrap();
     assert!(attr(&harvested, "deepstate_out").parse::<u128>().unwrap() > 0);
     let state = state_of(&world);
@@ -579,7 +617,7 @@ fn admin_guards_fee_pause_and_threshold() {
         .execute_contract(
             alice.clone(),
             world.vault.clone(),
-            &ExecuteMsg::Harvest {},
+            &ExecuteMsg::Harvest { min_deepstate: u(1) },
             &[],
         )
         .unwrap();
@@ -602,6 +640,7 @@ fn admin_guards_fee_pause_and_threshold() {
             deposits_paused: None,
             withdrawals_paused: None,
             harvest_paused: None,
+            keeper: None,
         },
         &[],
     );
@@ -622,6 +661,7 @@ fn admin_guards_fee_pause_and_threshold() {
             deposits_paused: None,
             withdrawals_paused: None,
             harvest_paused: None,
+            keeper: None,
         },
         &[],
     );
@@ -644,6 +684,7 @@ fn admin_guards_fee_pause_and_threshold() {
                 deposits_paused: Some(true),
                 withdrawals_paused: None,
                 harvest_paused: None,
+            keeper: None,
             },
             &[],
         )
@@ -662,7 +703,7 @@ fn admin_guards_fee_pause_and_threshold() {
         .execute_contract(
             alice.clone(),
             world.vault.clone(),
-            &ExecuteMsg::Harvest {},
+            &ExecuteMsg::Harvest { min_deepstate: u(1) },
             &[],
         )
         .unwrap();
@@ -672,7 +713,7 @@ fn admin_guards_fee_pause_and_threshold() {
     let bad_funds = world.app.execute_contract(
         alice,
         world.vault.clone(),
-        &ExecuteMsg::Harvest {},
+        &ExecuteMsg::Harvest { min_deepstate: u(1) },
         &[coin(1, "uusd")],
     );
     assert!(bad_funds.is_err());
@@ -686,7 +727,7 @@ fn router_route_buys_deepstate() {
     advance(&mut world, YEAR);
     let harvested = world
         .app
-        .execute_contract(alice, world.vault.clone(), &ExecuteMsg::Harvest {}, &[])
+        .execute_contract(alice, world.vault.clone(), &ExecuteMsg::Harvest { min_deepstate: u(1) }, &[])
         .unwrap();
     let fee: u128 = attr(&harvested, "fee").parse().unwrap();
     let gross: u128 = attr(&harvested, "gross").parse().unwrap();
@@ -730,12 +771,146 @@ fn instantiate_rejects_a_bad_validator_and_a_bad_fee() {
             max_spread: Decimal::percent(1),
             min_harvest: u(1),
             unbonding_period: Some(UNBONDING),
+            keeper: world.alice.to_string(),
         },
         &[],
         "bad-vault",
         None,
     );
     assert!(bogus.is_err());
+}
+
+#[test]
+fn staking_delta_counts_only_coins_the_message_did_not_spend() {
+    assert_eq!(rewards_from_staking(u(1_000), u(1_040), u(0)), u(40));
+    assert_eq!(rewards_from_staking(u(1_000), u(910), u(100)), u(10));
+    assert_eq!(rewards_from_staking(u(1_000), u(900), u(100)), u(0));
+    assert_eq!(rewards_from_staking(u(50), u(40), u(0)), u(0));
+}
+
+#[test]
+fn queued_luna_is_excluded_from_the_next_share_price() {
+    let mut world = world(1, 0, false);
+    let alice = world.alice.clone();
+    let bob = world.bob.clone();
+    deposit(&mut world, &alice, 1_000_000);
+    world
+        .app
+        .execute_contract(
+            alice.clone(),
+            world.vault.clone(),
+            &ExecuteMsg::Withdraw { shares: u(500_000) },
+            &[],
+        )
+        .unwrap();
+    assert_eq!(state_of(&world).total_delegated, u(1_000_000));
+    assert_eq!(state_of(&world).queued_luna, u(500_000));
+
+    deposit(&mut world, &bob, 1_000_000);
+    // Backing is 500_000 against 500_000 shares, so Bob is not diluted by Alice's queue.
+    assert_eq!(user_of(&world, &bob).shares, u(1_000_000));
+    assert_eq!(user_of(&world, &alice).shares, u(500_000));
+}
+
+#[test]
+fn withdrawals_batch_every_three_days_and_stop_at_seven() {
+    const DAY: u64 = 24 * 60 * 60;
+    let mut world = world_with_period(1, 0, false, 31 * DAY);
+    let alice = world.alice.clone();
+    deposit(&mut world, &alice, 10_000_000);
+
+    for i in 0..7 {
+        if i > 0 {
+            advance(&mut world, 3 * DAY);
+        }
+        world
+            .app
+            .execute_contract(
+                alice.clone(),
+                world.vault.clone(),
+                &ExecuteMsg::Withdraw { shares: u(1_000) },
+                &[],
+            )
+            .unwrap();
+        let delegated = state_of(&world).total_delegated;
+        process(&mut world, &alice);
+        assert!(state_of(&world).total_delegated < delegated);
+        assert_eq!(state_of(&world).queued_luna, u(0));
+        assert_eq!(state_of(&world).open_unbonding_batches, i as u64 + 1);
+    }
+
+    let too_soon = world
+        .app
+        .execute_contract(alice.clone(), world.vault.clone(), &ExecuteMsg::ProcessQueue {}, &[])
+        .unwrap_err();
+    assert!(too_soon.to_string().contains("not due"));
+
+    advance(&mut world, 3 * DAY);
+    world
+        .app
+        .execute_contract(
+            alice.clone(),
+            world.vault.clone(),
+            &ExecuteMsg::Withdraw { shares: u(1_000) },
+            &[],
+        )
+        .unwrap();
+    let full = world
+        .app
+        .execute_contract(alice.clone(), world.vault.clone(), &ExecuteMsg::ProcessQueue {}, &[])
+        .unwrap_err();
+    assert!(full.to_string().contains("7 open unbondings"));
+    assert_eq!(state_of(&world).open_unbonding_batches, 7);
+    assert_eq!(state_of(&world).queued_luna, u(1_000));
+
+    // The first batch was opened at t=0 with a 31-day clock, so day 31 frees one slot.
+    advance(&mut world, 10 * DAY);
+    process(&mut world, &alice);
+    assert_eq!(state_of(&world).queued_luna, u(0));
+    assert_eq!(state_of(&world).open_unbonding_batches, 7);
+}
+
+#[test]
+fn harvest_is_keeper_only_and_enforces_min_deepstate() {
+    let mut world = world(1, 1_000, false);
+    let alice = world.alice.clone();
+    let bob = world.bob.clone();
+    deposit(&mut world, &alice, 2_000_000);
+    advance(&mut world, YEAR);
+
+    let denied = world
+        .app
+        .execute_contract(
+            bob,
+            world.vault.clone(),
+            &ExecuteMsg::Harvest { min_deepstate: u(1) },
+            &[],
+        )
+        .unwrap_err();
+    assert!(denied.to_string().contains("keeper"));
+
+    let zero = world
+        .app
+        .execute_contract(
+            alice.clone(),
+            world.vault.clone(),
+            &ExecuteMsg::Harvest { min_deepstate: u(0) },
+            &[],
+        )
+        .unwrap_err();
+    assert!(zero.to_string().contains("greater than zero"));
+
+    let slipped = world
+        .app
+        .execute_contract(
+            alice,
+            world.vault.clone(),
+            &ExecuteMsg::Harvest { min_deepstate: u(u128::MAX / 4) },
+            &[],
+        )
+        .unwrap_err();
+    assert!(slipped.to_string().contains("min_deepstate"));
+    assert_eq!(deepstate(&world, &world.vault), u(0));
 }
 
 #[cosmwasm_schema::cw_serde]

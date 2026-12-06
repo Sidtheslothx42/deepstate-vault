@@ -71,6 +71,24 @@ pub enum ContractError {
     #[error("nothing to claim")]
     NothingToClaim,
 
+    #[error("harvest is restricted to the keeper")]
+    NotKeeper,
+
+    #[error("min_deepstate must be greater than zero")]
+    MinReceiveRequired,
+
+    #[error("simulated return is below min_deepstate")]
+    Slippage,
+
+    #[error("unbonding batch is not due yet")]
+    BatchTooSoon,
+
+    #[error("phoenix-1 allows only 7 open unbondings to one validator")]
+    ChainUnbondingFull,
+
+    #[error("nothing queued to unstake")]
+    NothingQueued,
+
     #[error("team fee cannot exceed {max} bps")]
     FeeTooHigh { max: u16 },
 

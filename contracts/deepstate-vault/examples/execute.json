@@ -2,9 +2,11 @@
 
 { "withdraw": { "shares": "1000000" } }
 
+{ "process_queue": {} }
+
 { "withdraw_unbonded": {} }
 
-{ "harvest": {} }
+{ "harvest": { "min_deepstate": "1000000" } }
 
 { "claim": {} }
 

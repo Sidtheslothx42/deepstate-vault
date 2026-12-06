@@ -25,18 +25,24 @@ pub struct InstantiateMsg {
     pub min_harvest: Uint128,
     /// Seconds. Must equal the chain unbonding period. Defaults to 21 days.
     pub unbonding_period: Option<u64>,
+    /// The only address that may call `harvest`.
+    pub keeper: String,
 }
 
 #[cw_serde]
 pub enum ExecuteMsg {
     /// Stake attached `uluna` with the house validator. Mints shares.
     Deposit {},
-    /// Undelegate `shares` of principal. Luna is released after the unbonding period.
+    /// Burn `shares` and queue the uluna. It is undelegated in the next batch, not in this message.
     Withdraw { shares: Uint128 },
+    /// Undelegate every queued withdrawal as one chain entry. Permissionless.
+    /// At most once every 3 days, and only while the contract has fewer than 7 open unbondings.
+    ProcessQueue {},
     /// Send matured unbonded uluna to the caller. Does not sell it.
     WithdrawUnbonded {},
-    /// Claim staking rewards, take the team fee, swap the rest for DeepState.
-    Harvest {},
+    /// Keeper only. Claim staking rewards, take the fee, swap the rest.
+    /// `min_deepstate` is an absolute floor from off-chain, not the spot price.
+    Harvest { min_deepstate: Uint128 },
     /// Transfer the caller's accrued DeepState.
     Claim {},
     UpdateConfig {
@@ -52,6 +58,7 @@ pub enum ExecuteMsg {
         deposits_paused: Option<bool>,
         withdrawals_paused: Option<bool>,
         harvest_paused: Option<bool>,
+        keeper: Option<String>,
     },
     UpdateAdmin {
         admin: String,
@@ -98,6 +105,7 @@ pub struct ConfigResponse {
     pub deposits_paused: bool,
     pub withdrawals_paused: bool,
     pub harvest_paused: bool,
+    pub keeper: String,
 }
 
 #[cw_serde]
@@ -117,6 +125,10 @@ pub struct StateResponse {
     /// What harvest may fee and swap. Never includes principal.
     pub harvestable_uluna: Uint128,
     pub deepstate_balance: Uint128,
+    /// Uluna owed to queued withdrawals. Still delegated, not a chain unbonding yet.
+    pub queued_luna: Uint128,
+    /// Open chain unbonding entries this contract has created and not yet finished.
+    pub open_unbonding_batches: u64,
 }
 
 #[cw_serde]
@@ -128,10 +140,17 @@ pub struct UnbondingResponse {
 }
 
 #[cw_serde]
+pub struct QueuedResponse {
+    pub id: u64,
+    pub amount: Uint128,
+}
+
+#[cw_serde]
 pub struct UserResponse {
     pub shares: Uint128,
     pub deposited_luna: Uint128,
     pub pending_deepstate: Uint128,
+    pub queued: Vec<QueuedResponse>,
     pub unbondings: Vec<UnbondingResponse>,
 }
 

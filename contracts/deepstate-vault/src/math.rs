@@ -10,7 +10,17 @@ pub const MAX_FEE_BPS: u16 = 5_000;
 pub const MAX_UNBONDINGS_PER_USER: usize = 32;
 pub const MAX_UNBONDING_PERIOD: u64 = 31 * 24 * 60 * 60;
 pub const DEFAULT_UNBONDING_PERIOD: u64 = 21 * 24 * 60 * 60;
+/// phoenix-1 `max_entries`: one delegator can have this many open unbondings per validator.
+pub const MAX_CHAIN_UNBONDING_ENTRIES: u64 = 7;
+/// One undelegate batch per window. 21 days / 7 entries = 3 days, so a full queue cannot exceed the chain cap.
+pub const UNBONDING_BATCH_INTERVAL: u64 = 3 * 24 * 60 * 60;
 pub const LUNA_DENOM: &str = "uluna";
+
+/// Rewards auto-paid when a staking message spends `spent` liquid uluna.
+/// `after = before - spent + rewards` on a delegate.
+pub fn rewards_from_staking(before: Uint128, after: Uint128, spent: Uint128) -> Uint128 {
+    after.saturating_add(spent).saturating_sub(before)
+}
 
 /// Floor the team fee. Dust stays in the swap leg, so it is bought for depositors.
 pub fn split_fee(gross: Uint128, fee_bps: u16) -> StdResult<(Uint128, Uint128)> {

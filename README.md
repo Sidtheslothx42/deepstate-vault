@@ -14,7 +14,7 @@ Two admins exist, and they are not the same key.
 
 | Admin | Where it is set | What it can do |
 |---|---|---|
-| In-contract `admin` | Field in the instantiate message | Fee, treasury, pool, route, spread, harvest threshold, pause flags, `acknowledge_shortfall`, and `update_admin`. Cannot change the validator, the DeepState token, or the unbonding period. |
+| In-contract `admin` | Field in the instantiate message | Fee, treasury, pool, route, spread, harvest threshold, pause flags, keeper, `acknowledge_shortfall`, and `update_admin`. Cannot change the validator, the DeepState token, or the unbonding period. |
 | Chain admin | `--admin` on the instantiate transaction | Migrate only. `migrate` accepts a newer `cw2` build of `crates.io:deepstate-vault` and nothing else. Leave this unset and the code is immutable. |
 
 These three message fields are permanent. A mistake means a new code id and a new contract.
@@ -23,7 +23,7 @@ These three message fields are permanent. A mistake means a new code id and a ne
 |---|---|---|
 | `validator` | `terravaloper1re2zywqcy5j9a55mzln0c8wya35qluen2w5vnr` | Deposits delegate here forever. A jailed or missing validator fails deposits. The contract cannot be pointed at another one. |
 | `deepstate_token` | The DeepState CW20 | Claims transfer that token. The wrong address pays the wrong token forever. |
-| `unbonding_period` | `1814400` (21 days, phoenix-1) | Longer than the chain, and depositors wait past the real release. Shorter, and they are told LUNA is ready before the chain has released it. Either way the coins are not sold: liability starts at the undelegate, and only a staking-reward claim can feed the swap. |
+| `unbonding_period` | `1814400` (21 days, phoenix-1) | Longer than the chain, and depositors wait past the real release. Shorter, and they are told LUNA is ready before the chain has released it. Coins are not sold either way. A withdrawal only queues. Liability starts when `process_queue` undelegates the batch. |
 
 Instantiate sends no messages and takes no coins. Do not attach `uluna`.
 
@@ -33,7 +33,7 @@ Direct pool: omit `astroport_router` and `swap_operations`. Instantiate queries 
 
 Router: set `astroport_router` and `swap_operations` together. One without the other reverts with an invalid route config. The first hop must offer `uluna`. The last hop must ask for the same `deepstate_token`. Only the shape is checked. A route with no liquidity still instantiates, and harvest fails later. `astroport_pool` is still required and must be a valid address. Put the real pair there even in router mode.
 
-`team_fee_bps` above `5000` reverts. `max_spread` above `"0.15"` reverts. `admin`, `treasury`, `deepstate_token`, `astroport_pool`, and `astroport_router` must be valid `terra1` addresses. `unbonding_period` must be from 1 second through 31 days. Omitting it defaults to `1814400`, which is correct for phoenix-1. Set it anyway.
+`team_fee_bps` above `5000` reverts. `max_spread` above `"0.15"` reverts. `admin`, `treasury`, `keeper`, `deepstate_token`, `astroport_pool`, and `astroport_router` must be valid addresses. `unbonding_period` must be from 1 second through 31 days. Omitting it defaults to `1814400`, which is correct for phoenix-1. Set it anyway. `keeper` is required. Only that address can call `harvest`.
 
 The validator check is the prefix `terravaloper1`, a length of 40 to 90, and lowercase alphanumeric characters. It does not check the bech32 checksum, and it does not check that the validator exists or is bonded. Confirm that on chain before you send.
 
@@ -45,7 +45,7 @@ The validator check is the prefix `terravaloper1`, a length of 40 to 90, and low
 
 `min_harvest` is in `uluna` (6 decimals). `"1000000"` is 1 LUNA. Below that, harvest still claims, and the LUNA sits in the contract. It is not delegated and it is not swapped until a later harvest clears the threshold. `"0"` tries to swap every dust claim and will revert on a thin pool.
 
-`max_spread` is a decimal string. `"0.01"` is 1%. On a direct pair that is Astroport `max_spread`, with `belief_price = offer / simulated return`. On the router, `minimum_receive = simulated × (1 − max_spread)`.
+`keeper` calls `harvest` with `min_deepstate`, an absolute DeepState floor from off-chain, not the spot price. `0` reverts. The direct pair is sent with `belief_price = uluna_in / min_deepstate` and `max_spread = 0`. The router uses that same floor as `minimum_receive`. The stored `max_spread` is not the sandwich defence. Anyone can call `process_queue`, at most once every 3 days, and it will not undelegate while 7 unbondings are already open. That is the phoenix-1 `max_entries` limit. Withdrawals queue until that batch.
 
 ### Message
 
@@ -59,10 +59,11 @@ The validator check is the prefix `terravaloper1`, a length of 40 to 90, and low
   "team_fee_bps": 1000,
   "max_spread": "0.01",
   "min_harvest": "1000000",
-  "unbonding_period": 1814400
+  "unbonding_period": 1814400,
+  "keeper": "terra1..."
 }
 ```
 
-Nothing is staked until the first `deposit` with `uluna` attached. That deposit mints 1 share per uluna. There is no dead-share mint. A later deposit prices shares off the live delegation, so a slash is shared. If the delegation is fully slashed while shares still exist, new deposits revert.
+Nothing is staked until the first `deposit` with `uluna` attached. That deposit mints 1 share per uluna. There is no dead-share mint. A later deposit prices shares off the live delegation minus luna already queued, so a slash is shared and a queued exit is not sold to the next depositor. If that backing is fully slashed while shares still exist, new deposits revert.
 
-Worked fee, using the same integers as the contract: 100 LUNA of rewards at 10% sends 10 LUNA to the treasury and buys DeepState with 90 LUNA. The full split, the share index, withdrawals, and the shortfall escape hatch are in the [contract README](contracts/deepstate-vault/README.md).
+Worked fee, using the same integers as the contract: 100 LUNA of rewards at 10% sends 10 LUNA to the treasury and buys DeepState with 90 LUNA. The batch queue, the reward snapshot, the keeper floor, and four limits that are still trusted behaviour are in the [contract README](contracts/deepstate-vault/README.md).
