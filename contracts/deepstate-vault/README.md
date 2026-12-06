@@ -8,6 +8,63 @@ House validator, set at instantiate and immutable after that:
 terravaloper1re2zywqcy5j9a55mzln0c8wya35qluen2w5vnr
 ```
 
+## Before you instantiate
+
+Two admins exist, and they are not the same key.
+
+| Admin | Where it is set | What it can do |
+|---|---|---|
+| In-contract `admin` | Field in the instantiate message | Fee, treasury, pool, route, spread, harvest threshold, pause flags, `acknowledge_shortfall`, and `update_admin`. Cannot change the validator, the DeepState token, or the unbonding period. |
+| Chain admin | `--admin` on the instantiate transaction | Migrate only. `migrate` accepts a newer `cw2` build of `crates.io:deepstate-vault` and nothing else. Leave this unset and the code is immutable. |
+
+These three message fields are permanent. A mistake means a new code id and a new contract.
+
+| Field | Set it to | If it is wrong |
+|---|---|---|
+| `validator` | `terravaloper1re2zywqcy5j9a55mzln0c8wya35qluen2w5vnr` | Deposits delegate here forever. A jailed or missing validator fails deposits. The contract cannot be pointed at another one. |
+| `deepstate_token` | The DeepState CW20 | Claims transfer that token. The wrong address pays the wrong token forever. |
+| `unbonding_period` | `1814400` (21 days, phoenix-1) | Longer than the chain, and matured principal is not reserved, so the next harvest sells it. Shorter, and users are told LUNA is ready before the chain has released it. |
+
+Instantiate sends no messages and takes no coins. Do not attach `uluna`.
+
+### What the transaction checks
+
+Direct pool: omit `astroport_router` and `swap_operations`. Instantiate queries `pair {}` on `astroport_pool` and requires exactly two assets, `uluna` and `deepstate_token`. Any other pair reverts. The pool can be changed later. The token cannot, so read `pair {}` yourself and confirm the token side before you sign.
+
+Router: set `astroport_router` and `swap_operations` together. One without the other reverts with an invalid route config. The first hop must offer `uluna`. The last hop must ask for the same `deepstate_token`. Only the shape is checked. A route with no liquidity still instantiates, and harvest fails later. `astroport_pool` is still required and must be a valid address. Put the real pair there even in router mode.
+
+`team_fee_bps` above `5000` reverts. `max_spread` above `"0.15"` reverts. `admin`, `treasury`, `deepstate_token`, `astroport_pool`, and `astroport_router` must be valid `terra1` addresses. `unbonding_period` must be from 1 second through 31 days. Omitting it defaults to `1814400`, which is correct for phoenix-1. Set it anyway.
+
+The validator check is the prefix `terravaloper1`, a length of 40 to 90, and lowercase alphanumeric characters. It does not check the bech32 checksum, and it does not check that the validator exists or is bonded. Confirm that on chain before you send.
+
+`treasury` should be a wallet or multisig you control, not this contract. Fees arrive there as `uluna`.
+
+### The numbers
+
+`team_fee_bps` is out of `10_000`, taken from gross staking rewards and paid in `uluna`. `1000` is 10%. The division floors, so dust stays with depositors: a 1 uluna reward at 10% pays a 0 fee. `0` is allowed. `5000` (50%) is the cap.
+
+`min_harvest` is in `uluna` (6 decimals). `"1000000"` is 1 LUNA. Below that, harvest still claims, and the LUNA sits in the contract. It is not delegated and it is not swapped until a later harvest clears the threshold. `"0"` tries to swap every dust claim and will revert on a thin pool.
+
+`max_spread` is a decimal string. `"0.01"` is 1%. On a direct pair that is Astroport `max_spread`, with `belief_price = offer / simulated return`. On the router, `minimum_receive = simulated × (1 − max_spread)`.
+
+### Message
+
+```json
+{
+  "admin": "terra1...",
+  "treasury": "terra1...",
+  "validator": "terravaloper1re2zywqcy5j9a55mzln0c8wya35qluen2w5vnr",
+  "deepstate_token": "terra1...",
+  "astroport_pool": "terra1...",
+  "team_fee_bps": 1000,
+  "max_spread": "0.01",
+  "min_harvest": "1000000",
+  "unbonding_period": 1814400
+}
+```
+
+Nothing is staked until the first `deposit` with `uluna` attached. That deposit mints 1 share per uluna. There is no dead-share mint. A later deposit prices shares off the live delegation, so a slash is shared. If the delegation is fully slashed while shares still exist, new deposits revert.
+
 ## Reward flow
 
 1. A depositor sends `uluna`. The contract mints shares and delegates that coin to the house validator in the same transaction.
