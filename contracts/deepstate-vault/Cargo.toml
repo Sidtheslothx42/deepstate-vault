@@ -1,0 +1,30 @@
+[package]
+name = "deepstate-vault"
+version = "0.1.0"
+edition = "2021"
+description = "Stake uluna to the DeepState house validator and pay depositors in DeepState"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+library = []
+
+[dependencies]
+cosmwasm-schema = "=3.0.12"
+cosmwasm-std = { version = "=3.0.12", features = ["staking"] }
+cw-storage-plus = "=3.0.1"
+cw2 = "=3.0.0"
+thiserror = "=2.0.21"
+
+[dev-dependencies]
+cw-multi-test = { version = "=3.0.1", features = ["staking"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

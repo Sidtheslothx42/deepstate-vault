@@ -1,0 +1,16 @@
+node_modules/
+dist/
+.output/
+.vinxi/
+.tanstack/
+.vercel/
+.grok/
+artifacts/
+screenshots/
+target/
+contracts/**/target/
+.env
+.env.*
+*.local
+.project_id
+.node_modules.lock

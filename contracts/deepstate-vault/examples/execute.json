@@ -1,0 +1,21 @@
+{ "deposit": {} }
+
+{ "withdraw": { "shares": "1000000" } }
+
+{ "withdraw_unbonded": {} }
+
+{ "harvest": {} }
+
+{ "claim": {} }
+
+{
+  "update_config": {
+    "team_fee_bps": 800,
+    "treasury": "terra1treasury",
+    "min_harvest": "5000000",
+    "max_spread": "0.01",
+    "deposits_paused": false,
+    "withdrawals_paused": false,
+    "harvest_paused": false
+  }
+}

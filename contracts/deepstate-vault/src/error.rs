@@ -1,0 +1,100 @@
+use cosmwasm_std::{
+    CheckedMultiplyRatioError, ConversionOverflowError, OverflowError, StdError,
+};
+use thiserror::Error;
+
+#[derive(Error, Debug)]
+pub enum ContractError {
+    #[error("{0}")]
+    Std(#[from] StdError),
+
+    #[error("{0}")]
+    Overflow(#[from] OverflowError),
+
+    #[error("{0}")]
+    Conversion(#[from] ConversionOverflowError),
+
+    #[error("{0}")]
+    Ratio(#[from] CheckedMultiplyRatioError),
+
+    #[error("unauthorized")]
+    Unauthorized,
+
+    #[error("deposits are paused")]
+    DepositsPaused,
+
+    #[error("withdrawals are paused")]
+    WithdrawalsPaused,
+
+    #[error("harvest is paused")]
+    HarvestPaused,
+
+    #[error("harvest already in progress")]
+    HarvestInProgress,
+
+    #[error("no uluna sent")]
+    NoFunds,
+
+    #[error("amount must be greater than zero")]
+    ZeroAmount,
+
+    #[error("send only native uluna")]
+    InvalidFunds,
+
+    #[error("this entry point does not accept funds")]
+    UnexpectedFunds,
+
+    #[error("insufficient shares")]
+    InsufficientShares,
+
+    #[error("deposit is too small to mint a share")]
+    DepositTooSmall,
+
+    #[error("delegation was fully slashed")]
+    FullySlashed,
+
+    #[error("nothing currently unbonded and matured")]
+    NothingToRelease,
+
+    #[error("unbonded luna is not in the contract yet")]
+    UnbondingNotReleased,
+
+    #[error("too many open unbondings")]
+    TooManyUnbondings,
+
+    #[error("unbonding entry not found")]
+    UnbondingNotFound,
+
+    #[error("shortfall acknowledgement must reduce the recorded amount")]
+    InvalidShortfall,
+
+    #[error("nothing to claim")]
+    NothingToClaim,
+
+    #[error("team fee cannot exceed {max} bps")]
+    FeeTooHigh { max: u16 },
+
+    #[error("max spread cannot exceed 15%")]
+    SpreadTooHigh,
+
+    #[error("unbonding period must be from 1 second through 31 days")]
+    InvalidUnbondingPeriod,
+
+    #[error("validator must be a terravaloper address")]
+    InvalidValidator,
+
+    #[error("pool must be a two-sided uluna / deepstate pair")]
+    InvalidPool,
+
+    #[error("router and swap operations must be set together")]
+    InvalidRouteConfig,
+
+    #[error("swap route must start with uluna and end in the deepstate token")]
+    InvalidRoute,
+
+    #[error("swap simulation returned zero")]
+    NoLiquidity,
+
+    #[error("unknown reply id {id}")]
+    UnknownReply { id: u64 },
+}

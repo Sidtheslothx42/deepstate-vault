@@ -1,0 +1,89 @@
+use cosmwasm_std::{StdError, StdResult, Uint128, Uint256};
+
+/// DeepState credited per share, scaled by 1e18 so pro-rata splits stay integral.
+pub fn index_scale() -> Uint256 {
+    Uint256::from(1_000_000_000_000_000_000u128)
+}
+
+pub const FEE_DENOM: u128 = 10_000;
+pub const MAX_FEE_BPS: u16 = 5_000;
+pub const MAX_UNBONDINGS_PER_USER: usize = 32;
+pub const MAX_UNBONDING_PERIOD: u64 = 31 * 24 * 60 * 60;
+pub const DEFAULT_UNBONDING_PERIOD: u64 = 21 * 24 * 60 * 60;
+pub const LUNA_DENOM: &str = "uluna";
+
+/// Floor the team fee. Dust stays in the swap leg, so it is bought for depositors.
+pub fn split_fee(gross: Uint128, fee_bps: u16) -> StdResult<(Uint128, Uint128)> {
+    let fee = gross.checked_multiply_ratio(u128::from(fee_bps), FEE_DENOM)?;
+    let swap = gross.checked_sub(fee)?;
+    Ok((fee, swap))
+}
+
+/// 1 share per uluna on an empty vault. Afterwards, shares are pro-rata to the
+/// live delegation so a slash is socialised across shareholders.
+pub fn shares_for_deposit(
+    amount: Uint128,
+    total_shares: Uint128,
+    total_delegated: Uint128,
+) -> Result<Uint128, StdError> {
+    if amount.is_zero() {
+        return Err(StdError::msg("zero deposit"));
+    }
+    if total_shares.is_zero() {
+        return Ok(amount);
+    }
+    if total_delegated.is_zero() {
+        return Err(StdError::msg("fully slashed"));
+    }
+    let shares = amount.checked_multiply_ratio(total_shares, total_delegated)?;
+    if shares.is_zero() {
+        return Err(StdError::msg("deposit too small"));
+    }
+    Ok(shares)
+}
+
+pub fn luna_for_shares(
+    shares: Uint128,
+    total_shares: Uint128,
+    total_delegated: Uint128,
+) -> StdResult<Uint128> {
+    if shares.is_zero() || total_shares.is_zero() {
+        return Err(StdError::msg("zero shares"));
+    }
+    if shares > total_shares {
+        return Err(StdError::msg("shares exceed supply"));
+    }
+    Ok(shares.checked_multiply_ratio(total_delegated, total_shares)?)
+}
+
+pub fn credit_index(index: Uint256, total_shares: Uint128, amount: Uint128) -> StdResult<Uint256> {
+    if total_shares.is_zero() || amount.is_zero() {
+        return Ok(index);
+    }
+    let delta = Uint256::from(amount)
+        .checked_mul(index_scale())?
+        .checked_div(Uint256::from(total_shares))?;
+    index
+        .checked_add(delta)
+        .map_err(|err| StdError::msg(err.to_string()))
+}
+
+pub fn pending_rewards(
+    shares: Uint128,
+    user_index: Uint256,
+    global_index: Uint256,
+    stored: Uint128,
+) -> StdResult<Uint128> {
+    if shares.is_zero() || global_index == user_index {
+        return Ok(stored);
+    }
+    let delta = global_index
+        .checked_sub(user_index)
+        .map_err(|err| StdError::msg(err.to_string()))?;
+    let accrued = Uint256::from(shares)
+        .checked_mul(delta)?
+        .checked_div(index_scale())?;
+    stored
+        .checked_add(Uint128::try_from(accrued)?)
+        .map_err(StdError::msg)
+}
