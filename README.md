@@ -24,7 +24,7 @@ These three message fields are permanent. A mistake means a new code id and a ne
 |---|---|---|
 | `validator` | `terravaloper1re2zywqcy5j9a55mzln0c8wya35qluen2w5vnr` | Deposits delegate here forever. A jailed or missing validator fails deposits. The contract cannot be pointed at another one. |
 | `deepstate_token` | The DeepState CW20 | Claims transfer that token. The wrong address pays the wrong token forever. |
-| `unbonding_period` | `1814400` (21 days, phoenix-1) | Longer than the chain, and matured principal is not reserved, so the next harvest sells it. Shorter, and users are told LUNA is ready before the chain has released it. |
+| `unbonding_period` | `1814400` (21 days, phoenix-1) | Longer than the chain, and depositors wait past the real release. Shorter, and they are told LUNA is ready before the chain has released it. Either way the coins are not sold: liability starts at the undelegate, and only a staking-reward claim can feed the swap. |
 
 Instantiate sends no messages and takes no coins. Do not attach `uluna`.
 

@@ -53,4 +53,12 @@ pub const USER_UNBONDINGS: Map<&Addr, Vec<u64>> = Map::new("user_unbondings");
 pub const NEXT_UNBONDING_ID: Item<u64> = Item::new("next_unbonding_id");
 pub const MATURED_CURSOR: Item<u64> = Item::new("matured_cursor");
 pub const LIQUID_RESERVED: Item<Uint128> = Item::new("liquid_reserved");
+/// Every open unbonding, from the undelegate message until it is paid out.
+/// Harvest may not spend the contract balance below this, even if the coins
+/// arrive before `completion_time`.
+pub const PRINCIPAL_LIABILITY: Item<Uint128> = Item::new("principal_liability");
+/// uluna observed as the balance increase from `WithdrawDelegatorReward`.
+/// Fees and swaps debit this bucket and nothing else.
+pub const REWARD_FLOAT: Item<Uint128> = Item::new("reward_float");
+pub const PRECLAIM_BALANCE: Item<Uint128> = Item::new("preclaim_balance");
 pub const HARVEST_LOCK: Item<bool> = Item::new("harvest_lock");

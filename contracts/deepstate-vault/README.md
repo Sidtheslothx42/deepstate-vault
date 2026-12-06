@@ -23,7 +23,7 @@ These three message fields are permanent. A mistake means a new code id and a ne
 |---|---|---|
 | `validator` | `terravaloper1re2zywqcy5j9a55mzln0c8wya35qluen2w5vnr` | Deposits delegate here forever. A jailed or missing validator fails deposits. The contract cannot be pointed at another one. |
 | `deepstate_token` | The DeepState CW20 | Claims transfer that token. The wrong address pays the wrong token forever. |
-| `unbonding_period` | `1814400` (21 days, phoenix-1) | Longer than the chain, and matured principal is not reserved, so the next harvest sells it. Shorter, and users are told LUNA is ready before the chain has released it. |
+| `unbonding_period` | `1814400` (21 days, phoenix-1) | Longer than the chain, and depositors wait past the real release. Shorter, and they are told LUNA is ready before the chain has released it. Either way the coins are not sold: liability starts at the undelegate, and only a staking-reward claim can feed the swap. |
 
 Instantiate sends no messages and takes no coins. Do not attach `uluna`.
 
@@ -70,12 +70,11 @@ Nothing is staked until the first `deposit` with `uluna` attached. That deposit 
 1. A depositor sends `uluna`. The contract mints shares and delegates that coin to the house validator in the same transaction.
 2. Anyone calls `harvest`.
 3. The contract claims `WithdrawDelegatorReward` for the house validator.
-4. Matured, unpaid unbondings are subtracted from the contract's `uluna` balance. That remainder is the gross reward. It is never delegated back.
-5. `fee = gross * team_fee_bps / 10_000` (floor). The fee is sent to the treasury in `uluna`.
-6. `swap = gross - fee` is sold through the configured Astroport pool, or through the Astroport router when a route is set.
-7. DeepState received by the contract is credited to a share index. Depositors call `claim` for their balance. Unclaimed tokens stay in the contract.
-
-While `gross` is below `min_harvest`, the claim still happens and the LUNA sits in the contract until a later harvest clears the threshold. It is not delegated.
+4. The contract claims `WithdrawDelegatorReward` for the house validator. Only the `uluna` that arrives in that claim is added to the reward float. Principal already sitting in the contract is not part of the float.
+5. While the float is below `min_harvest`, it stays in the contract. It is not delegated and it is not swapped.
+6. `fee = gross * team_fee_bps / 10_000` (floor), where `gross` is the float, and never more than `balance - principal_liability`. The fee is sent to the treasury in `uluna`.
+7. `swap = gross - fee` is sold through the configured Astroport pool, or through the Astroport router when a route is set.
+8. DeepState received by the contract is credited to a share index. Depositors call `claim` for their balance. Unclaimed tokens stay in the contract.
 
 ## Fee maths
 
@@ -114,13 +113,19 @@ A later deposit does not dilute rewards already in the index. Rewards are not re
 1_814_400 seconds
 ```
 
-If the contract's period is longer than the chain's, released principal sits unreserved and the next harvest will sell it. If it is shorter, depositors are told the LUNA is ready before the chain has released it. Set them equal.
+Set them equal so depositors are not told the LUNA is ready before the chain has released it, and so they are not made to wait longer than the chain. A mismatch does **not** let harvest sell principal. The undelegate is a liability from the moment it is sent, and only coins that arrived inside `WithdrawDelegatorReward` can be fee'd or swapped.
 
-Each address may have 32 open unbondings. Completing an unbonding stays available while new withdrawals are paused, so a pause cannot trap LUNA that has already been undelegated.
+Each address may have 32 open unbondings. `withdraw_unbonded` pays the caller, and only entries whose owner is that caller. There is no recipient field. Someone else's matured LUNA cannot be claimed. Completing an unbonding stays available while new withdrawals are paused, so a pause cannot trap LUNA that has already been undelegated. The payout cannot be taken from the reward float: if the float still holds the staking rewards, principal is paid from the coins underneath it.
 
 A slash during unbonding can make the contract's balance smaller than the amount it recorded. `withdraw_unbonded` then waits rather than paying out of someone else's rewards. The admin can `acknowledge_shortfall` to lower a recorded unbonding. That entry point cannot raise an amount, and it does not move tokens. It is the escape hatch so a shortfall cannot freeze harvest forever. Abusing it before the chain has released the LUNA would let a later harvest treat principal as reward.
 
 ## Swap safety
+
+Principal and rewards sit in the same `uluna` balance, so the contract does not guess by subtraction alone.
+
+- `withdraw` records `principal_liability` immediately, for the full undelegated amount, not when the unbonding clock later matures. Harvest may not spend the balance below that liability. Coins the chain releases early are already inside it.
+- `reward_float` grows only by the balance increase inside the `WithdrawDelegatorReward` submessage. Unbonding credits arrive in the bank begin-blocker, outside that delta, so they never enter the float. A donation sent straight to the contract does not enter it either.
+- The fee and the swap debit the float, and only the part of the float that sits above the liability. `acknowledge_shortfall` can lower a recorded unbonding. It does not move those coins into the float, so a write-down cannot turn principal into a buy.
 
 Direct mode queries the pool and requires the pair to be `uluna` plus the DeepState CW20. The harvest simulates the swap, then sends Astroport `swap` with `belief_price = offer / return` and the configured `max_spread` (cap 15%).
 
@@ -219,4 +224,4 @@ From this directory:
 cargo test
 ```
 
-Covers share and fee maths, deposit and the unbonding delay, harvest fee plus swap plus pro-rata claim, a router route, and the rule that matured principal is reserved out of the swap.
+Covers share and fee maths, deposit and the unbonding delay, harvest fee plus swap plus pro-rata claim, a router route, principal that the chain releases early, and the rule that only the unbonding's owner is paid.

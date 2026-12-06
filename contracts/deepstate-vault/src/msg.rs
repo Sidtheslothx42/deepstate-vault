@@ -109,7 +109,12 @@ pub struct StateResponse {
     pub total_deepstate_claimed: Uint128,
     pub deepstate_unclaimed: Uint128,
     pub liquid_reserved: Uint128,
+    /// Open unbondings, including ones the chain has not released yet.
+    pub principal_liability: Uint128,
+    /// Staking rewards observed from the claim, still sitting in the contract.
+    pub reward_float: Uint128,
     pub uluna_balance: Uint128,
+    /// What harvest may fee and swap. Never includes principal.
     pub harvestable_uluna: Uint128,
     pub deepstate_balance: Uint128,
 }

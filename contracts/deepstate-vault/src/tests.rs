@@ -66,6 +66,10 @@ struct World {
 }
 
 fn world(min_harvest: u128, fee_bps: u16, via_router: bool) -> World {
+    world_with_period(min_harvest, fee_bps, via_router, UNBONDING)
+}
+
+fn world_with_period(min_harvest: u128, fee_bps: u16, via_router: bool, unbonding_period: u64) -> World {
     let mut app = AppBuilder::new().build(|router, api, storage| {
         router
             .staking
@@ -225,7 +229,7 @@ fn world(min_harvest: u128, fee_bps: u16, via_router: bool) -> World {
                 team_fee_bps: fee_bps,
                 max_spread: Decimal::percent(1),
                 min_harvest: u(min_harvest),
-                unbonding_period: Some(UNBONDING),
+                unbonding_period: Some(unbonding_period),
             },
             &[],
             "deepstate-vault",
@@ -480,6 +484,86 @@ fn matured_principal_is_reserved_and_not_swapped() {
         .unwrap();
     assert_eq!(balance(&world, &alice) - before, u(4_000_000));
     assert_eq!(state_of(&world).liquid_reserved, u(0));
+}
+
+#[test]
+fn early_released_principal_is_not_sold_and_only_the_owner_is_paid() {
+    let mut world = world_with_period(1, 1_000, false, 1_000_000);
+    let alice = world.alice.clone();
+    let bob = world.bob.clone();
+    deposit(&mut world, &alice, 10_000_000);
+    advance(&mut world, YEAR);
+
+    let shares = user_of(&world, &alice).shares;
+    let withdrawn = world
+        .app
+        .execute_contract(
+            alice.clone(),
+            world.vault.clone(),
+            &ExecuteMsg::Withdraw {
+                shares: shares.multiply_ratio(4u128, 10u128),
+            },
+            &[],
+        )
+        .unwrap();
+    let principal: u128 = attr(&withdrawn, "uluna").parse().unwrap();
+    assert!(principal > 0);
+
+    // Chain unbonding is 120s. The contract clock is 1_000_000s, so the coins
+    // land in the bank while the entry is still immature.
+    advance(&mut world, UNBONDING);
+    let state = state_of(&world);
+    assert_eq!(state.principal_liability, u(principal));
+    assert_eq!(state.liquid_reserved, u(0));
+
+    let harvested = world
+        .app
+        .execute_contract(alice.clone(), world.vault.clone(), &ExecuteMsg::Harvest {}, &[])
+        .unwrap();
+    assert!(attr(&harvested, "deepstate_out").parse::<u128>().unwrap() > 0);
+    let state = state_of(&world);
+    assert_eq!(state.uluna_balance, u(principal));
+    assert_eq!(state.harvestable_uluna, u(0));
+    assert_eq!(state.principal_liability, u(principal));
+
+    let too_soon = world.app.execute_contract(
+        alice.clone(),
+        world.vault.clone(),
+        &ExecuteMsg::WithdrawUnbonded {},
+        &[],
+    );
+    assert!(too_soon.unwrap_err().to_string().contains("nothing currently unbonded"));
+
+    let stranger = world.app.execute_contract(
+        bob.clone(),
+        world.vault.clone(),
+        &ExecuteMsg::WithdrawUnbonded {},
+        &[],
+    );
+    assert!(stranger.unwrap_err().to_string().contains("nothing currently unbonded"));
+
+    advance(&mut world, 1_000_000);
+    let before = balance(&world, &alice);
+    world
+        .app
+        .execute_contract(
+            alice.clone(),
+            world.vault.clone(),
+            &ExecuteMsg::WithdrawUnbonded {},
+            &[],
+        )
+        .unwrap();
+    assert_eq!(balance(&world, &alice) - before, u(principal));
+    assert_eq!(state_of(&world).principal_liability, u(0));
+    assert_eq!(state_of(&world).uluna_balance, u(0));
+
+    let still_stranger = world.app.execute_contract(
+        bob,
+        world.vault.clone(),
+        &ExecuteMsg::WithdrawUnbonded {},
+        &[],
+    );
+    assert!(still_stranger.is_err());
 }
 
 #[test]

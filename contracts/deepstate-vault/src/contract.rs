@@ -1,8 +1,11 @@
 //! Stake deposited `uluna` with one validator and stream the rewards out as DeepState.
 //!
-//! Liquid uluna is split into two buckets. Matured unbondings are reserved and
-//! can only be paid back to the depositor. Everything else is staking reward:
-//! the team fee is sent to the treasury, and the remainder is swapped.
+//! Principal and rewards share one bank balance, so they are separated by how
+//! the coins arrived. An undelegate increases `principal_liability` immediately.
+//! Only the balance increase inside `WithdrawDelegatorReward` increases
+//! `reward_float`. Harvest spends the float, and never spends the balance below
+//! the liability. `withdraw_unbonded` pays the owner of those entries and cannot
+//! be paid from the float.
 
 use cosmwasm_std::{
     coin, to_json_binary, BankMsg, CosmosMsg, Decimal, Deps, DepsMut, Env, Event, MessageInfo,
@@ -28,7 +31,8 @@ use crate::msg::{
 };
 use crate::state::{
     Config, Unbonding, UserStake, VaultState, CONFIG, HARVEST_LOCK, LIQUID_RESERVED,
-    MATURED_CURSOR, NEXT_UNBONDING_ID, STATE, UNBONDINGS, USERS, USER_UNBONDINGS,
+    MATURED_CURSOR, NEXT_UNBONDING_ID, PRECLAIM_BALANCE, PRINCIPAL_LIABILITY, REWARD_FLOAT, STATE,
+    UNBONDINGS, USERS, USER_UNBONDINGS,
 };
 
 const CONTRACT_NAME: &str = "crates.io:deepstate-vault";
@@ -58,6 +62,9 @@ pub fn instantiate(
     NEXT_UNBONDING_ID.save(deps.storage, &0)?;
     MATURED_CURSOR.save(deps.storage, &0)?;
     LIQUID_RESERVED.save(deps.storage, &Uint128::zero())?;
+    PRINCIPAL_LIABILITY.save(deps.storage, &Uint128::zero())?;
+    REWARD_FLOAT.save(deps.storage, &Uint128::zero())?;
+    PRECLAIM_BALANCE.save(deps.storage, &Uint128::zero())?;
     HARVEST_LOCK.save(deps.storage, &false)?;
 
     Ok(Response::new()
@@ -259,6 +266,8 @@ fn execute_withdraw(
     ids.push(id);
     USER_UNBONDINGS.save(deps.storage, &info.sender, &ids)?;
     NEXT_UNBONDING_ID.save(deps.storage, &(id + 1))?;
+    let liability = PRINCIPAL_LIABILITY.load(deps.storage)?;
+    PRINCIPAL_LIABILITY.save(deps.storage, &liability.checked_add(luna)?)?;
 
     Ok(Response::new()
         .add_message(CosmosMsg::Staking(StakingMsg::Undelegate {
@@ -292,6 +301,9 @@ fn execute_withdraw_unbonded(
     let mut releasing = Vec::new();
     for id in ids {
         let entry = UNBONDINGS.load(deps.storage, id)?;
+        if entry.owner != info.sender {
+            return Err(ContractError::Unauthorized);
+        }
         if entry.completion_time <= now {
             owed = owed.checked_add(entry.amount)?;
             releasing.push(id);
@@ -305,7 +317,10 @@ fn execute_withdraw_unbonded(
 
     let balance = uluna_balance(deps.as_ref(), &env.contract.address)?;
     let reserved = LIQUID_RESERVED.load(deps.storage)?;
-    let available = min_u128(balance, reserved);
+    let float = REWARD_FLOAT.load(deps.storage)?;
+    // Rewards stay in the float. What remains is principal (and donations).
+    let principal_cash = balance.saturating_sub(float);
+    let available = min_u128(principal_cash, reserved);
     if available < owed {
         return Err(ContractError::UnbondingNotReleased);
     }
@@ -314,6 +329,8 @@ fn execute_withdraw_unbonded(
         UNBONDINGS.remove(deps.storage, *id);
     }
     LIQUID_RESERVED.save(deps.storage, &reserved.checked_sub(owed)?)?;
+    let liability = PRINCIPAL_LIABILITY.load(deps.storage)?;
+    PRINCIPAL_LIABILITY.save(deps.storage, &liability.checked_sub(owed)?)?;
     USER_UNBONDINGS.save(deps.storage, &info.sender, &still)?;
 
     Ok(Response::new()
@@ -346,6 +363,8 @@ fn execute_harvest(
     if pending.is_zero() {
         return distribute_liquid_rewards(deps, env);
     }
+    let snapshot = uluna_balance(deps.as_ref(), &env.contract.address)?;
+    PRECLAIM_BALANCE.save(deps.storage, &snapshot)?;
     HARVEST_LOCK.save(deps.storage, &true)?;
 
     Ok(Response::new()
@@ -362,19 +381,36 @@ fn execute_harvest(
         ))
 }
 
-fn after_claim(deps: DepsMut, env: Env, msg: Reply) -> Result<Response, ContractError> {
+fn after_claim(mut deps: DepsMut, env: Env, msg: Reply) -> Result<Response, ContractError> {
     if let SubMsgResult::Err(err) = msg.result {
         HARVEST_LOCK.save(deps.storage, &false)?;
         return Err(StdError::msg(err).into());
     }
+    credit_claimed_rewards(deps.branch(), &env)?;
     distribute_liquid_rewards(deps, env)
+}
+
+/// The claim submessage is the only path that may enlarge the reward float.
+/// Unbonding credits land in a bank begin-blocker, outside this delta, so they
+/// cannot become harvestable.
+fn credit_claimed_rewards(deps: DepsMut, env: &Env) -> Result<(), ContractError> {
+    let before = PRECLAIM_BALANCE.load(deps.storage)?;
+    let now = uluna_balance(deps.as_ref(), &env.contract.address)?;
+    let incoming = now.saturating_sub(before);
+    if incoming.is_zero() {
+        return Ok(());
+    }
+    let float = REWARD_FLOAT.load(deps.storage)?.checked_add(incoming)?;
+    REWARD_FLOAT.save(deps.storage, &float)?;
+    Ok(())
 }
 
 fn distribute_liquid_rewards(deps: DepsMut, env: Env) -> Result<Response, ContractError> {
     let config = CONFIG.load(deps.storage)?;
     let balance = uluna_balance(deps.as_ref(), &env.contract.address)?;
-    let reserved = LIQUID_RESERVED.load(deps.storage)?;
-    let gross = balance.saturating_sub(reserved);
+    let principal = PRINCIPAL_LIABILITY.load(deps.storage)?;
+    let float = REWARD_FLOAT.load(deps.storage)?;
+    let gross = min_u128(float, balance.saturating_sub(principal));
 
     if gross < config.min_harvest || gross.is_zero() {
         HARVEST_LOCK.save(deps.storage, &false)?;
@@ -382,17 +418,21 @@ fn distribute_liquid_rewards(deps: DepsMut, env: Env) -> Result<Response, Contra
             Event::new("harvest")
                 .add_attribute("stage", "skipped")
                 .add_attribute("gross", gross)
+                .add_attribute("reward_float", float)
+                .add_attribute("principal_liability", principal)
                 .add_attribute("min_harvest", config.min_harvest),
         ));
     }
 
     let (fee, swap_amount) = split_fee(gross, config.team_fee_bps)?;
+    REWARD_FLOAT.save(deps.storage, &float.checked_sub(gross)?)?;
     let mut response = Response::new().add_event(
         Event::new("harvest")
             .add_attribute("stage", "swap")
             .add_attribute("gross", gross)
             .add_attribute("fee", fee)
-            .add_attribute("swap_amount", swap_amount),
+            .add_attribute("swap_amount", swap_amount)
+            .add_attribute("principal_liability", principal),
     );
 
     if !fee.is_zero() {
@@ -590,6 +630,8 @@ fn execute_acknowledge_shortfall(
         let reserved = LIQUID_RESERVED.load(deps.storage)?;
         LIQUID_RESERVED.save(deps.storage, &reserved.checked_sub(diff)?)?;
     }
+    let liability = PRINCIPAL_LIABILITY.load(deps.storage)?;
+    PRINCIPAL_LIABILITY.save(deps.storage, &liability.checked_sub(diff)?)?;
 
     if new_amount.is_zero() {
         UNBONDINGS.remove(deps.storage, id);
@@ -635,6 +677,8 @@ fn query_state(deps: Deps, env: Env) -> StdResult<StateResponse> {
     let state = STATE.load(deps.storage)?;
     let delegated = delegated_amount(deps, &env.contract.address, &config.validator)?;
     let reserved = LIQUID_RESERVED.load(deps.storage)?;
+    let principal = PRINCIPAL_LIABILITY.load(deps.storage)?;
+    let float = REWARD_FLOAT.load(deps.storage)?;
     let balance = uluna_balance(deps, &env.contract.address)?;
     let deepstate = cw20_balance(deps, &config.deepstate_token, &env.contract.address)?;
     Ok(StateResponse {
@@ -647,8 +691,10 @@ fn query_state(deps: Deps, env: Env) -> StdResult<StateResponse> {
             .total_deepstate_indexed
             .checked_sub(state.total_deepstate_claimed)?,
         liquid_reserved: reserved,
+        principal_liability: principal,
+        reward_float: float,
         uluna_balance: balance,
-        harvestable_uluna: balance.saturating_sub(reserved),
+        harvestable_uluna: min_u128(float, balance.saturating_sub(principal)),
         deepstate_balance: deepstate,
     })
 }
