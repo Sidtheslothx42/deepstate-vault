@@ -3,11 +3,10 @@
 Stake native LUNA (`uluna`) with the DeepState house validator on Terra `phoenix-1`. Staking rewards are claimed, a team fee is skimmed in LUNA, and the rest is bought into the DeepState CW20 on Astroport and paid to depositors pro-rata. Principal is not compounded and is not sold.
 
 ```text
-contracts/deepstate-vault/   CosmWasm contract, tests, and instantiate examples
-src/                         Desk that runs the same integer maths in the browser
+contracts/deepstate-vault/   CosmWasm crate, tests, and instantiate examples
 ```
 
-The contract reference, fee maths, messages, and tests are in [contracts/deepstate-vault/README.md](contracts/deepstate-vault/README.md). Read the section below before you instantiate. Those fields do not all come back.
+Build and test from that directory with `cargo test`. Release wasm is `cargo build --release --target wasm32-unknown-unknown`. Do not commit `target/` or the `.wasm`. Run the binary through the CosmWasm optimizer before storing it on phoenix-1. Instantiate attaches no coins. The message and the fields that lock forever are below.
 
 ## Before you instantiate
 

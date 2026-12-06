@@ -1,16 +1,8 @@
-node_modules/
-dist/
-.output/
-.vinxi/
-.tanstack/
-.vercel/
-.grok/
-artifacts/
-screenshots/
-target/
-contracts/**/target/
-.env
-.env.*
-*.local
-.project_id
-.node_modules.lock
+# This repo is the vault crate only. Everything else stays untracked.
+/*
+!/.gitignore
+!/README.md
+!/contracts/
+/contracts/*
+!/contracts/deepstate-vault/
+/contracts/deepstate-vault/target/
