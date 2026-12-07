@@ -10,8 +10,8 @@ use cw_storage_plus::{Item, Map};
 use crate::astroport::{AssetInfo, SwapOperation};
 use crate::contract::{execute, instantiate, query, reply};
 use crate::math::{
-    credit_index, index_scale, pending_rewards, rewards_from_staking, shares_for_deposit, split_fee,
-    LUNA_DENOM,
+    bump_yield_index, credit_index, freeze_yield, index_scale, pending_rewards, project_yield,
+    rewards_from_staking, shares_for_deposit, split_fee, RewardEpoch, YieldPos, LUNA_DENOM,
 };
 use crate::msg::{ExecuteMsg, InstantiateMsg, QueryMsg, StateResponse, UserResponse};
 use crate::astroport;
@@ -54,6 +54,55 @@ fn reward_index_pays_pro_rata_without_dust_when_it_divides() {
     assert_eq!(alice_pending, u(300));
     assert_eq!(bob_pending, u(100));
     assert!(index_scale() > Uint256::zero());
+}
+
+#[test]
+fn yield_pays_only_luna_that_was_staked() {
+    let mut index = Uint256::zero();
+    index = bump_yield_index(index, u(10), u(100)).unwrap();
+    let alice = YieldPos {
+        yielding: u(100),
+        index: Uint256::zero(),
+        pending_uluna: u(0),
+        epoch: 0,
+        pending_deep: u(0),
+    };
+    let bob = freeze_yield(
+        YieldPos {
+            yielding: u(0),
+            ..alice
+        },
+        index,
+        &[],
+    )
+    .unwrap();
+    let mut bob = bob;
+    bob.yielding = u(100);
+    let first = RewardEpoch {
+        uluna_index: index,
+        gross: u(10),
+        deep: u(20),
+    };
+    let (alice_pay, _) = project_yield(alice, index, &[first.clone()]).unwrap();
+    let (bob_pay, _) = project_yield(bob, index, &[first.clone()]).unwrap();
+    assert_eq!(alice_pay.pending_deep, u(20));
+    assert_eq!(bob_pay.pending_deep, u(0));
+
+    let next = bump_yield_index(index, u(10), u(200)).unwrap();
+    let second = RewardEpoch {
+        uluna_index: next,
+        gross: u(10),
+        deep: u(20),
+    };
+    let (alice_all, _) = project_yield(alice, next, &[first.clone(), second.clone()]).unwrap();
+    let (bob_all, _) = project_yield(bob, next, &[second.clone()]).unwrap();
+    assert_eq!(alice_all.pending_deep, u(30));
+    assert_eq!(bob_all.pending_deep, u(10));
+
+    let mut left = freeze_yield(alice, index, &[]).unwrap();
+    left.yielding = u(0);
+    let (left_pay, _) = project_yield(left, next, &[first, second]).unwrap();
+    assert_eq!(left_pay.pending_deep, u(20));
 }
 
 struct World {
@@ -786,6 +835,69 @@ fn staking_delta_counts_only_coins_the_message_did_not_spend() {
     assert_eq!(rewards_from_staking(u(1_000), u(910), u(100)), u(10));
     assert_eq!(rewards_from_staking(u(1_000), u(900), u(100)), u(0));
     assert_eq!(rewards_from_staking(u(50), u(40), u(0)), u(0));
+}
+
+#[test]
+fn rewards_follow_luna_only_while_it_is_staked() {
+    let mut world = world(1, 1_000, false);
+    let alice = world.alice.clone();
+    let bob = world.bob.clone();
+    deposit(&mut world, &alice, 3_000_000);
+    deposit(&mut world, &bob, 1_000_000);
+    assert_eq!(state_of(&world).total_yielding, u(4_000_000));
+    advance(&mut world, YEAR);
+
+    world
+        .app
+        .execute_contract(
+            alice.clone(),
+            world.vault.clone(),
+            &ExecuteMsg::Withdraw {
+                shares: u(3_000_000),
+            },
+            &[],
+        )
+        .unwrap();
+    assert_eq!(user_of(&world, &alice).yielding, u(3_000_000));
+    assert_eq!(user_of(&world, &alice).shares, u(0));
+
+    let harvested = world
+        .app
+        .execute_contract(
+            alice.clone(),
+            world.vault.clone(),
+            &ExecuteMsg::Harvest { min_deepstate: u(1) },
+            &[],
+        )
+        .unwrap();
+    let out: u128 = attr(&harvested, "deepstate_out").parse().unwrap();
+    let alice_pending = user_of(&world, &alice).pending_deepstate;
+    let bob_pending = user_of(&world, &bob).pending_deepstate;
+    assert_eq!(alice_pending + bob_pending, u(out));
+    assert_eq!(alice_pending, bob_pending * u(3));
+
+    process(&mut world, &alice);
+    assert_eq!(user_of(&world, &alice).yielding, u(0));
+    assert_eq!(user_of(&world, &alice).pending_deepstate, alice_pending);
+    assert_eq!(state_of(&world).total_yielding, u(1_000_000));
+
+    advance(&mut world, YEAR);
+    let second = world
+        .app
+        .execute_contract(
+            alice.clone(),
+            world.vault.clone(),
+            &ExecuteMsg::Harvest { min_deepstate: u(1) },
+            &[],
+        )
+        .unwrap();
+    let out2: u128 = attr(&second, "deepstate_out").parse().unwrap();
+    assert!(out2 > 0);
+    assert_eq!(user_of(&world, &alice).pending_deepstate, alice_pending);
+    assert_eq!(
+        user_of(&world, &bob).pending_deepstate - bob_pending,
+        u(out2)
+    );
 }
 
 #[test]

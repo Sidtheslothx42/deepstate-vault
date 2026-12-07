@@ -3,6 +3,7 @@ use cosmwasm_std::{Addr, Decimal, Uint128, Uint256};
 use cw_storage_plus::{Item, Map};
 
 use crate::astroport::SwapOperation;
+use crate::math::RewardEpoch;
 
 #[cw_serde]
 pub struct Config {
@@ -35,7 +36,14 @@ pub struct VaultState {
 #[cw_serde]
 pub struct UserStake {
     pub shares: Uint128,
+    /// uluna of this user that is still delegated. Reward weight, not the principal claim.
+    pub yielding: Uint128,
+    /// Checkpoint in the yield index.
     pub index: Uint256,
+    /// Yield already assigned, not yet bought into DeepState.
+    pub pending_uluna: Uint128,
+    pub epoch: u64,
+    /// DeepState bought and waiting for `claim`.
     pub pending: Uint128,
 }
 
@@ -44,6 +52,8 @@ pub struct Unbonding {
     pub id: u64,
     pub owner: Addr,
     pub amount: Uint128,
+    /// Yielding removed when the batch is undelegated. The pre-slash amount.
+    pub yield_stop: Uint128,
     pub completion_time: u64,
 }
 
@@ -66,6 +76,17 @@ pub struct UnbondingBatch {
 pub struct BalanceSnapshot {
     pub balance: Uint128,
     pub spent: Uint128,
+    /// Set when this snapshot is a deposit. Yielding is added after the auto-claim is indexed.
+    pub deposit_user: Option<Addr>,
+    pub deposit_amount: Uint128,
+    /// Set when this snapshot is an undelegate. Queued stake stops yielding after the auto-claim.
+    pub stop_yielding: bool,
+}
+
+#[cw_serde]
+pub struct CloseYield {
+    pub owner: Addr,
+    pub amount: Uint128,
 }
 
 pub const CONFIG: Item<Config> = Item::new("config");
@@ -91,6 +112,12 @@ pub const PRINCIPAL_LIABILITY: Item<Uint128> = Item::new("principal_liability");
 /// uluna observed arriving from a staking message, beyond the coins that message spends.
 /// Fees and swaps debit this bucket and nothing else.
 pub const REWARD_FLOAT: Item<Uint128> = Item::new("reward_float");
+pub const TOTAL_YIELDING: Item<Uint128> = Item::new("total_yielding");
+pub const EPOCHS: Map<u64, RewardEpoch> = Map::new("epochs");
+pub const NEXT_EPOCH: Item<u64> = Item::new("next_epoch");
+pub const CLOSING: Map<u64, CloseYield> = Map::new("closing");
+pub const CLOSING_COUNT: Item<u64> = Item::new("closing_count");
 pub const SNAPSHOT: Item<BalanceSnapshot> = Item::new("stake_snapshot");
+pub const HARVEST_GROSS: Item<Uint128> = Item::new("harvest_gross");
 pub const HARVEST_MIN: Item<Uint128> = Item::new("harvest_min");
 pub const HARVEST_LOCK: Item<bool> = Item::new("harvest_lock");

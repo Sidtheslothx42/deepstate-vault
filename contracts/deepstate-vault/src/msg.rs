@@ -129,6 +129,8 @@ pub struct StateResponse {
     pub queued_luna: Uint128,
     /// Open chain unbonding entries this contract has created and not yet finished.
     pub open_unbonding_batches: u64,
+    /// uluna still delegated and therefore still earning. Includes queued withdrawals.
+    pub total_yielding: Uint128,
 }
 
 #[cw_serde]
@@ -150,6 +152,10 @@ pub struct UserResponse {
     pub shares: Uint128,
     pub deposited_luna: Uint128,
     pub pending_deepstate: Uint128,
+    /// uluna of this user that is still delegated.
+    pub yielding: Uint128,
+    /// Staking yield assigned to this user that has not been bought yet.
+    pub unconverted_uluna: Uint128,
     pub queued: Vec<QueuedResponse>,
     pub unbondings: Vec<UnbondingResponse>,
 }

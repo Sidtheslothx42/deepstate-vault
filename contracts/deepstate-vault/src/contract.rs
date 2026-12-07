@@ -3,8 +3,9 @@
 //! Withdrawals are queued and undelegated in one batch every 3 days, because
 //! phoenix-1 allows only 7 unbonding entries per delegator and validator.
 //! A delegate or undelegate auto-pays pending rewards; the balance around that
-//! message is what gets added to `reward_float`. Harvest spends the float and
-//! is callable only by the keeper, with an absolute `min_deepstate` floor.
+//! message is what gets added to `reward_float`, and only for LUNA that was
+//! already delegated. Harvest spends the float and is callable only by the keeper,
+//! with an absolute `min_deepstate` floor. Earning stops when that LUNA is undelegated.
 
 use cosmwasm_std::{
     coin, to_json_binary, BankMsg, CosmosMsg, Decimal, Deps, DepsMut, Env, Event, MessageInfo,
@@ -20,19 +21,22 @@ use crate::astroport::{
 };
 use crate::error::ContractError;
 use crate::math::{
-    credit_index, luna_for_shares, pending_rewards, rewards_from_staking, shares_for_deposit,
-    split_fee, DEFAULT_UNBONDING_PERIOD, LUNA_DENOM, MAX_CHAIN_UNBONDING_ENTRIES, MAX_FEE_BPS,
-    MAX_UNBONDINGS_PER_USER, MAX_UNBONDING_PERIOD, UNBONDING_BATCH_INTERVAL,
+    bump_yield_index, freeze_yield, luna_for_shares, project_yield, rewards_from_staking,
+    shares_for_deposit, split_fee, RewardEpoch, YieldPos, DEFAULT_UNBONDING_PERIOD, LUNA_DENOM,
+    MAX_CHAIN_UNBONDING_ENTRIES, MAX_FEE_BPS, MAX_UNBONDINGS_PER_USER, MAX_UNBONDING_PERIOD,
+    UNBONDING_BATCH_INTERVAL,
 };
 use crate::msg::{
     ConfigResponse, ExecuteMsg, InstantiateMsg, PendingRewardsResponse, QueryMsg, QueuedResponse,
     StateResponse, UnbondingResponse, UnbondingsResponse, UserResponse,
 };
 use crate::state::{
-    BalanceSnapshot, Config, QueuedWithdrawal, Unbonding, UnbondingBatch, UserStake, VaultState,
-    BATCHES, BATCH_CURSOR, CONFIG, HARVEST_LOCK, HARVEST_MIN, LAST_BATCH_TIME, LIQUID_RESERVED, MATURED_CURSOR,
-    NEXT_BATCH_ID, NEXT_QUEUE_ID, NEXT_UNBONDING_ID, PRINCIPAL_LIABILITY, QUEUE, QUEUE_HEAD,
-    QUEUED_LUNA, REWARD_FLOAT, SNAPSHOT, STATE, UNBONDINGS, USERS, USER_QUEUE, USER_UNBONDINGS,
+    BalanceSnapshot, CloseYield, Config, QueuedWithdrawal, Unbonding, UnbondingBatch, UserStake,
+    VaultState, BATCHES, BATCH_CURSOR, CLOSING, CLOSING_COUNT, CONFIG, EPOCHS, HARVEST_GROSS,
+    HARVEST_LOCK, HARVEST_MIN, LAST_BATCH_TIME, LIQUID_RESERVED, MATURED_CURSOR, NEXT_BATCH_ID,
+    NEXT_EPOCH, NEXT_QUEUE_ID, NEXT_UNBONDING_ID, PRINCIPAL_LIABILITY, QUEUE, QUEUE_HEAD,
+    QUEUED_LUNA, REWARD_FLOAT, SNAPSHOT, STATE, TOTAL_YIELDING, UNBONDINGS, USERS, USER_QUEUE,
+    USER_UNBONDINGS,
 };
 
 const CONTRACT_NAME: &str = "crates.io:deepstate-vault";
@@ -72,15 +76,22 @@ pub fn instantiate(
     LIQUID_RESERVED.save(deps.storage, &Uint128::zero())?;
     PRINCIPAL_LIABILITY.save(deps.storage, &Uint128::zero())?;
     REWARD_FLOAT.save(deps.storage, &Uint128::zero())?;
+    TOTAL_YIELDING.save(deps.storage, &Uint128::zero())?;
+    NEXT_EPOCH.save(deps.storage, &0)?;
+    CLOSING_COUNT.save(deps.storage, &0)?;
     SNAPSHOT.save(
         deps.storage,
         &BalanceSnapshot {
             balance: Uint128::zero(),
             spent: Uint128::zero(),
+            deposit_user: None,
+            deposit_amount: Uint128::zero(),
+            stop_yielding: false,
         },
     )?;
     HARVEST_LOCK.save(deps.storage, &false)?;
     HARVEST_MIN.save(deps.storage, &Uint128::zero())?;
+    HARVEST_GROSS.save(deps.storage, &Uint128::zero())?;
 
     Ok(Response::new()
         .add_attribute("action", "instantiate")
@@ -212,13 +223,12 @@ fn execute_deposit(
     })?;
 
     let mut user = load_user(deps.storage, &info.sender)?;
-    settle(&mut user, state.reward_index)?;
     user.shares = user.shares.checked_add(minted)?;
     USERS.save(deps.storage, &info.sender, &user)?;
 
     state.total_shares = state.total_shares.checked_add(minted)?;
     STATE.save(deps.storage, &state)?;
-    save_snapshot(deps.branch(), &env, amount)?;
+    save_snapshot(deps.branch(), &env, amount, Some(info.sender.clone()), amount, false)?;
 
     Ok(Response::new()
         .add_submessage(SubMsg::reply_on_success(
@@ -259,7 +269,6 @@ fn execute_withdraw(
         return Err(ContractError::InsufficientShares);
     }
 
-    settle(&mut user, state.reward_index)?;
     let supply_before = state.total_shares;
     let backing = share_backing(deps.as_ref(), &env.contract.address, &config.validator)?;
     let luna = luna_for_shares(shares, supply_before, backing)?;
@@ -335,6 +344,7 @@ fn execute_process_queue(
     }
     let actual = min_u128(queued_total, delegated);
     let mut entries = drain_queue(deps.storage)?;
+    let yield_stops: Vec<Uint128> = entries.iter().map(|entry| entry.amount).collect();
     scale_queue(&mut entries, actual, queued_total)?;
     QUEUED_LUNA.save(deps.storage, &Uint128::zero())?;
 
@@ -342,8 +352,21 @@ fn execute_process_queue(
         .checked_add(config.unbonding_period)
         .ok_or_else(|| StdError::msg("unbonding time overflow"))?;
     let mut released = Uint128::zero();
-    for entry in entries {
+    CLOSING_COUNT.save(deps.storage, &0)?;
+    for (entry, yield_stop) in entries.into_iter().zip(yield_stops) {
         drop_queued_id(deps.storage, &entry.owner, entry.id)?;
+        if !yield_stop.is_zero() {
+            let n = CLOSING_COUNT.load(deps.storage)?;
+            CLOSING.save(
+                deps.storage,
+                n,
+                &CloseYield {
+                    owner: entry.owner.clone(),
+                    amount: yield_stop,
+                },
+            )?;
+            CLOSING_COUNT.save(deps.storage, &(n + 1))?;
+        }
         if entry.amount.is_zero() {
             continue;
         }
@@ -355,6 +378,7 @@ fn execute_process_queue(
                 id,
                 owner: entry.owner.clone(),
                 amount: entry.amount,
+                yield_stop,
                 completion_time: completion,
             },
         )?;
@@ -380,7 +404,14 @@ fn execute_process_queue(
     LAST_BATCH_TIME.save(deps.storage, &now)?;
     let liability = PRINCIPAL_LIABILITY.load(deps.storage)?;
     PRINCIPAL_LIABILITY.save(deps.storage, &liability.checked_add(released)?)?;
-    save_snapshot(deps.branch(), &env, Uint128::zero())?;
+    save_snapshot(
+        deps.branch(),
+        &env,
+        Uint128::zero(),
+        None,
+        Uint128::zero(),
+        true,
+    )?;
 
     Ok(Response::new()
         .add_submessage(SubMsg::reply_on_success(
@@ -485,7 +516,14 @@ fn execute_harvest(
         return distribute_liquid_rewards(deps, env, min_deepstate);
     }
     HARVEST_MIN.save(deps.storage, &min_deepstate)?;
-    save_snapshot(deps.branch(), &env, Uint128::zero())?;
+    save_snapshot(
+        deps.branch(),
+        &env,
+        Uint128::zero(),
+        None,
+        Uint128::zero(),
+        false,
+    )?;
     HARVEST_LOCK.save(deps.storage, &true)?;
 
     Ok(Response::new()
@@ -507,18 +545,25 @@ fn after_claim(mut deps: DepsMut, env: Env, msg: Reply) -> Result<Response, Cont
         HARVEST_LOCK.save(deps.storage, &false)?;
         return Err(StdError::msg(err).into());
     }
-    credit_snapshot(deps.branch(), &env)?;
+    let unowed = credit_snapshot(deps.branch(), &env)?;
     let min_deepstate = HARVEST_MIN.load(deps.storage)?;
-    distribute_liquid_rewards(deps, env, min_deepstate)
+    let response = distribute_liquid_rewards(deps.branch(), env, min_deepstate)?;
+    pay_unowed(deps, response, unowed)
 }
 
-fn after_staking(deps: DepsMut, env: Env, msg: Reply) -> Result<Response, ContractError> {
+fn after_staking(mut deps: DepsMut, env: Env, msg: Reply) -> Result<Response, ContractError> {
     if let SubMsgResult::Err(err) = msg.result {
         return Err(StdError::msg(err).into());
     }
-    let credited = credit_snapshot(deps, &env)?;
-    Ok(Response::new()
-        .add_event(Event::new("staking_delta").add_attribute("reward_uluna", credited)))
+    let unowed = credit_snapshot(deps.branch(), &env)?;
+    reweight_after_staking(deps.branch())?;
+    let response = Response::new().add_event(
+        Event::new("staking_delta").add_attribute(
+            "reward_uluna",
+            if unowed.is_zero() { "indexed" } else { "unowed" },
+        ),
+    );
+    pay_unowed(deps, response, unowed)
 }
 
 fn distribute_liquid_rewards(
@@ -567,6 +612,7 @@ fn distribute_liquid_rewards(
         return Ok(response);
     }
 
+    HARVEST_GROSS.save(deps.storage, &gross)?;
     let swap = build_swap(
         deps.as_ref(),
         &config,
@@ -592,7 +638,8 @@ fn after_swap(deps: DepsMut, env: Env) -> Result<Response, ContractError> {
         ));
     }
 
-    if state.total_shares.is_zero() {
+    let gross = HARVEST_GROSS.load(deps.storage)?;
+    if gross.is_zero() {
         return Ok(Response::new()
             .add_message(transfer_deepstate(
                 &config.deepstate_token,
@@ -603,11 +650,21 @@ fn after_swap(deps: DepsMut, env: Env) -> Result<Response, ContractError> {
                 Event::new("swap")
                     .add_attribute("deepstate_out", received)
                     .add_attribute("recipient", config.treasury)
-                    .add_attribute("reason", "no_shareholders"),
+                    .add_attribute("reason", "unowed"),
             ));
     }
 
-    state.reward_index = credit_index(state.reward_index, state.total_shares, received)?;
+    let id = NEXT_EPOCH.load(deps.storage)?;
+    EPOCHS.save(
+        deps.storage,
+        id,
+        &RewardEpoch {
+            uluna_index: state.reward_index,
+            gross,
+            deep: received,
+        },
+    )?;
+    NEXT_EPOCH.save(deps.storage, &(id + 1))?;
     state.total_deepstate_indexed = state.total_deepstate_indexed.checked_add(received)?;
     STATE.save(deps.storage, &state)?;
 
@@ -628,12 +685,13 @@ fn execute_claim(
     let config = CONFIG.load(deps.storage)?;
     let mut state = STATE.load(deps.storage)?;
     let mut user = load_user(deps.storage, &info.sender)?;
-    let pending = pending_rewards(user.shares, user.index, state.reward_index, user.pending)?;
-    if pending.is_zero() {
+    let epochs = load_epochs(deps.storage, user.epoch)?;
+    let (pos, _) = project_yield(pos_of(&user), state.reward_index, &epochs)?;
+    if pos.pending_deep.is_zero() {
         return Err(ContractError::NothingToClaim);
     }
-    user.pending = Uint128::zero();
-    user.index = state.reward_index;
+    let pending = pos.pending_deep;
+    write_pos(&mut user, YieldPos { pending_deep: Uint128::zero(), ..pos });
     state.total_deepstate_claimed = state.total_deepstate_claimed.checked_add(pending)?;
     USERS.save(deps.storage, &info.sender, &user)?;
     STATE.save(deps.storage, &state)?;
@@ -829,6 +887,7 @@ fn query_state(deps: Deps, env: Env) -> StdResult<StateResponse> {
         deepstate_balance: deepstate,
         queued_luna: QUEUED_LUNA.load(deps.storage)?,
         open_unbonding_batches: open_batches(deps.storage, env.block.time.seconds())?,
+        total_yielding: TOTAL_YIELDING.load(deps.storage)?,
     })
 }
 
@@ -837,7 +896,9 @@ fn query_user(deps: Deps, env: Env, address: String) -> StdResult<UserResponse> 
     let state = STATE.load(deps.storage)?;
     let addr = deps.api.addr_validate(&address)?;
     let user = load_user(deps.storage, &addr)?;
-    let pending = pending_rewards(user.shares, user.index, state.reward_index, user.pending)?;
+    let epochs = load_epochs(deps.storage, user.epoch)?;
+    let (pos, tail) = project_yield(pos_of(&user), state.reward_index, &epochs)?;
+    let unconverted = pos.pending_uluna.checked_add(tail)?;
     let backing = share_backing(deps, &env.contract.address, &config.validator)?;
     let deposited = if user.shares.is_zero() || state.total_shares.is_zero() {
         Uint128::zero()
@@ -848,7 +909,9 @@ fn query_user(deps: Deps, env: Env, address: String) -> StdResult<UserResponse> 
     Ok(UserResponse {
         shares: user.shares,
         deposited_luna: deposited,
-        pending_deepstate: pending,
+        pending_deepstate: pos.pending_deep,
+        yielding: pos.yielding,
+        unconverted_uluna: unconverted,
         queued: user_queued(deps.storage, &addr)?,
         unbondings: user_unbondings(deps.storage, &addr, now)?,
     })
@@ -1004,21 +1067,124 @@ fn share_backing(deps: Deps, contract: &cosmwasm_std::Addr, validator: &str) -> 
     Ok(delegated.saturating_sub(queued))
 }
 
-fn save_snapshot(deps: DepsMut, env: &Env, spent: Uint128) -> StdResult<()> {
+fn save_snapshot(
+    deps: DepsMut,
+    env: &Env,
+    spent: Uint128,
+    deposit_user: Option<cosmwasm_std::Addr>,
+    deposit_amount: Uint128,
+    stop_yielding: bool,
+) -> StdResult<()> {
     let balance = uluna_balance(deps.as_ref(), &env.contract.address)?;
-    SNAPSHOT.save(deps.storage, &BalanceSnapshot { balance, spent })
+    SNAPSHOT.save(
+        deps.storage,
+        &BalanceSnapshot {
+            balance,
+            spent,
+            deposit_user,
+            deposit_amount,
+            stop_yielding,
+        },
+    )
 }
 
+/// Index auto-claimed rewards onto stake that was already yielding.
+/// Returns uluna that arrived while nobody was yielding; the caller sends it to the treasury.
 fn credit_snapshot(deps: DepsMut, env: &Env) -> Result<Uint128, ContractError> {
     let snap = SNAPSHOT.load(deps.storage)?;
     let now = uluna_balance(deps.as_ref(), &env.contract.address)?;
     let incoming = rewards_from_staking(snap.balance, now, snap.spent);
     if incoming.is_zero() {
+        return Ok(Uint128::zero());
+    }
+    let total = TOTAL_YIELDING.load(deps.storage)?;
+    if total.is_zero() {
         return Ok(incoming);
     }
     let float = REWARD_FLOAT.load(deps.storage)?.checked_add(incoming)?;
     REWARD_FLOAT.save(deps.storage, &float)?;
-    Ok(incoming)
+    let mut vault = STATE.load(deps.storage)?;
+    vault.reward_index = bump_yield_index(vault.reward_index, incoming, total)?;
+    STATE.save(deps.storage, &vault)?;
+    Ok(Uint128::zero())
+}
+
+fn reweight_after_staking(deps: DepsMut) -> Result<(), ContractError> {
+    let snap = SNAPSHOT.load(deps.storage)?;
+    if let Some(user) = snap.deposit_user {
+        let mut stake = load_user(deps.storage, &user)?;
+        let epochs = load_epochs(deps.storage, stake.epoch)?;
+        let global = STATE.load(deps.storage)?.reward_index;
+        let mut pos = freeze_yield(pos_of(&stake), global, &epochs)?;
+        pos.yielding = pos.yielding.checked_add(snap.deposit_amount)?;
+        write_pos(&mut stake, pos);
+        USERS.save(deps.storage, &user, &stake)?;
+        let total = TOTAL_YIELDING.load(deps.storage)?.checked_add(snap.deposit_amount)?;
+        TOTAL_YIELDING.save(deps.storage, &total)?;
+    }
+    if snap.stop_yielding {
+        let count = CLOSING_COUNT.load(deps.storage)?;
+        for id in 0..count {
+            let close = CLOSING.load(deps.storage, id)?;
+            CLOSING.remove(deps.storage, id);
+            let mut stake = load_user(deps.storage, &close.owner)?;
+            let epochs = load_epochs(deps.storage, stake.epoch)?;
+            let global = STATE.load(deps.storage)?.reward_index;
+            let mut pos = freeze_yield(pos_of(&stake), global, &epochs)?;
+            let stop = min_u128(close.amount, pos.yielding);
+            pos.yielding = pos.yielding.checked_sub(stop)?;
+            write_pos(&mut stake, pos);
+            USERS.save(deps.storage, &close.owner, &stake)?;
+            let total = TOTAL_YIELDING.load(deps.storage)?;
+            TOTAL_YIELDING.save(deps.storage, &total.checked_sub(min_u128(stop, total))?)?;
+        }
+        CLOSING_COUNT.save(deps.storage, &0)?;
+    }
+    Ok(())
+}
+
+fn pay_unowed(
+    deps: DepsMut,
+    mut response: Response,
+    unowed: Uint128,
+) -> Result<Response, ContractError> {
+    if unowed.is_zero() {
+        return Ok(response);
+    }
+    let config = CONFIG.load(deps.storage)?;
+    response = response.add_message(BankMsg::Send {
+        to_address: config.treasury.to_string(),
+        amount: vec![coin(unowed.u128(), LUNA_DENOM)],
+    });
+    Ok(response
+        .add_event(Event::new("unowed_rewards").add_attribute("uluna", unowed)))
+}
+
+fn load_epochs(storage: &dyn Storage, from: u64) -> StdResult<Vec<RewardEpoch>> {
+    let end = NEXT_EPOCH.load(storage)?;
+    let mut epochs = Vec::new();
+    for id in from..end {
+        epochs.push(EPOCHS.load(storage, id)?);
+    }
+    Ok(epochs)
+}
+
+fn pos_of(user: &UserStake) -> YieldPos {
+    YieldPos {
+        yielding: user.yielding,
+        index: user.index,
+        pending_uluna: user.pending_uluna,
+        epoch: user.epoch,
+        pending_deep: user.pending,
+    }
+}
+
+fn write_pos(user: &mut UserStake, pos: YieldPos) {
+    user.yielding = pos.yielding;
+    user.index = pos.index;
+    user.pending_uluna = pos.pending_uluna;
+    user.epoch = pos.epoch;
+    user.pending = pos.pending_deep;
 }
 
 fn sweep_batches(storage: &mut dyn Storage, now: u64) -> StdResult<u64> {
@@ -1144,15 +1310,12 @@ fn user_unbondings(storage: &dyn Storage, owner: &cosmwasm_std::Addr, now: u64) 
 fn load_user(storage: &dyn Storage, owner: &cosmwasm_std::Addr) -> StdResult<UserStake> {
     Ok(USERS.may_load(storage, owner)?.unwrap_or(UserStake {
         shares: Uint128::zero(),
+        yielding: Uint128::zero(),
         index: Uint256::zero(),
+        pending_uluna: Uint128::zero(),
+        epoch: 0,
         pending: Uint128::zero(),
     }))
-}
-
-fn settle(user: &mut UserStake, global_index: Uint256) -> StdResult<()> {
-    user.pending = pending_rewards(user.shares, user.index, global_index, user.pending)?;
-    user.index = global_index;
-    Ok(())
 }
 
 fn to_u128(amount: Uint256) -> StdResult<Uint128> {

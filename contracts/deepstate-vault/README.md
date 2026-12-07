@@ -68,17 +68,17 @@ Nothing is staked until the first `deposit` with `uluna` attached. That deposit 
 
 ## Reward flow
 
-1. A depositor sends `uluna`. The contract mints shares and delegates that coin to the house validator in the same transaction. Delegating auto-pays pending staking rewards on phoenix-1. The contract snapshots the `uluna` balance before the delegate and, in the reply, adds `after + spent - before` to `reward_float`. `spent` is the deposited uluna. The deposit itself is not a reward.
+1. A depositor sends `uluna`. The contract mints shares and delegates that coin to the house validator in the same transaction. Delegating auto-pays pending staking rewards on phoenix-1. Those rewards were earned before this deposit, so they are indexed to stake that was already yielding. The new uluna starts yielding only after that. The deposit itself is not a reward.
 2. `withdraw` burns shares and queues the uluna. It does not undelegate, so it does not open a chain unbonding and it does not move coins into the bank.
-3. Anyone may call `process_queue`. The first call can run immediately. After that, at most once every 3 days, and only while this contract has fewer than 7 open unbondings to the house validator. One call undelegates the whole queue as a single chain entry. That is the batch. The same balance delta as deposit is applied, with `spent = 0`, because an undelegate also auto-claims rewards.
+3. Anyone may call `process_queue`. The first call can run immediately. After that, at most once every 3 days, and only while this contract has fewer than 7 open unbondings to the house validator. One call undelegates the whole queue as a single chain entry. That is the batch. The undelegate auto-claims rewards first, and that delta is indexed while the queued uluna is still yielding. Then that uluna stops earning. The 21-day unbonding does not yield, on the chain or in the contract.
 4. Only the keeper may call `harvest`, and only with `min_deepstate` greater than zero.
 5. If the validator still owes rewards, harvest claims `WithdrawDelegatorReward` and adds that balance delta to the float. Pending rewards of zero skip the claim and use whatever is already in the float.
 6. While the spendable float is below `min_harvest`, it stays in the contract. It is not delegated and it is not swapped.
 7. `fee = gross * team_fee_bps / 10_000` (floor). `gross` is the float, and never more than `balance - principal_liability`. The fee is sent to the treasury in `uluna`.
 8. `swap = gross - fee` is sold through the configured Astroport pool, or through the Astroport router when a route is set, and it cannot fill below `min_deepstate`.
-9. DeepState received by the contract is credited to a share index. Depositors call `claim` for their balance. Unclaimed tokens stay in the contract.
+9. DeepState from the swap is split by the uluna yield each address earned while their LUNA was delegated, not by who holds shares at swap time. `claim` pays that balance. Unclaimed tokens stay in the contract. `withdraw` does not stop this. Shares burn at once, but yielding lasts until the batch undelegates.
 
-Delegating and undelegating are what used to leak rewards. The old contract only counted coins that arrived inside the explicit claim, so every deposit and every batch left auto-claimed uluna in the bank with nothing allowed to spend it. The snapshot is the fix. A donation sent straight to the contract, and the coins the chain releases when an unbonding finishes, are not inside that delta, so they do not enter the float.
+Delegating and undelegating are what used to leak rewards. The balance around each staking message is `after + spent - before`. `spent` is the deposit on a delegate and 0 on an undelegate or an explicit claim. A donation sent straight to the contract, and the coins the chain releases when an unbonding finishes, are not inside that delta, so they do not enter the float. If that delta arrives while nobody's LUNA is still delegated, it is sent to the treasury instead of being shared later.
 
 ## Fee maths
 
@@ -91,21 +91,16 @@ fee       = 100_000_000 * 1_000 / 10_000 = 10_000_000 uluna   (10 LUNA to treasu
 swap      = 90_000_000 uluna                                   (90 LUNA bought)
 ```
 
-DeepState is then split by shares held at harvest time. The index is scaled by `10^18`:
+DeepState is split by yielding uluna, not by shares held at the swap. The yield index is scaled by `10^18`. A bump is `incoming * 10^18 / total_yielding` at the moment the rewards are observed. A later swap converts each address's uluna claim at `deepstate / gross`.
 
-```text
-index += received * 10^18 / total_shares
-pending = shares * (index_now - index_user) / 10^18 + stored
-```
-
-Worked split, exact in integers: 4_000_000 shares outstanding, Alice holds 3_000_000, Bob holds 1_000_000, the swap returns 400 DeepState base units.
+Worked split, while both are still staked: Alice's LUNA is 3_000_000, Bob's is 1_000_000, the swap returns 400 DeepState.
 
 ```text
 Alice pending = 300
 Bob pending   = 100
 ```
 
-A later deposit does not dilute rewards already in the index. It can still take a share of rewards that were pending at the validator and not harvested yet. Harvesting often keeps that small. Rewards are not restaked. Until a slash, 1 share is 1 uluna of principal that has not been queued.
+Alice does not get that 300 if she had already been undelegated before the yield was earned. Bob does not get a cut of yield that was auto-claimed by his own deposit. Rewards are not restaked. Until a slash, 1 share is 1 uluna of principal that has not been queued. Queued uluna is still yielding.
 
 ## Withdrawals
 
@@ -150,10 +145,10 @@ These are not fixed in this build. Read them before the admin key is a single ho
 
 - `acknowledge_shortfall` can cut any open unbonding, not only one a slash actually hit. That is a lot of trust for one key. Use a multisig as `admin`.
 - If a slash hits during unbonding, the first address to call `withdraw_unbonded` is paid in full while the coins last. The last address absorbs the loss. The contract does not pro-rate a shortfall across the batch.
-- A deposit just before `harvest` is already in the share supply when the swap is indexed, so it takes a cut of rewards that accrued before it arrived. A keeper who harvests often keeps that small.
-- Integer rounding on the way out can leave the last withdrawer about 1 uluna short of the recorded amount. `withdraw_unbonded` then waits until the admin acknowledges the shortfall. It will not pay that uluna out of the reward float.
+- A slash while a withdrawal is still queued is eaten by the people who remain first. Queued amounts stay whole until the slash is larger than the stake that is left.
+- Integer rounding on the way out can leave the last withdrawer about 1 uluna short of the recorded amount. `withdraw_unbonded` then waits until the admin acknowledges the shortfall. It will not pay that uluna out of the reward float. A few base units of DeepState can also sit in the contract because the yield split floors.
 
-The unit tests assert the batch cap, the 3-day spacing, the keeper check, the `min_deepstate` floor, the share price with a live queue, and the pure reward-delta formula. cw-multi-test does not enforce the chain's 7-entry limit and does not auto-claim on delegate or undelegate, so those two chain behaviours are guarded in the contract and covered by the formula, not by the staking mock.
+The unit tests assert the batch cap, the 3-day spacing, the keeper check, the `min_deepstate` floor, the share price with a live queue, the pure reward-delta formula, and that DeepState follows LUNA only while it is still delegated. cw-multi-test does not enforce the chain's 7-entry limit and does not auto-claim on delegate or undelegate, so those two chain behaviours are guarded in the contract and covered by the formula, not by the staking mock.
 
 ## Messages
 

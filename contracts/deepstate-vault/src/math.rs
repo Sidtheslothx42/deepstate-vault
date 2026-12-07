@@ -1,3 +1,4 @@
+use cosmwasm_schema::cw_serde;
 use cosmwasm_std::{StdError, StdResult, Uint128, Uint256};
 
 /// DeepState credited per share, scaled by 1e18 so pro-rata splits stay integral.
@@ -96,4 +97,92 @@ pub fn pending_rewards(
     stored
         .checked_add(Uint128::try_from(accrued)?)
         .map_err(StdError::msg)
+}
+
+/// One keeper swap. `uluna_index` is the yield index after the uluna in `gross` was assigned.
+#[cw_serde]
+pub struct RewardEpoch {
+    pub uluna_index: Uint256,
+    pub gross: Uint128,
+    pub deep: Uint128,
+}
+
+/// A depositor's place in the yield index. `pending_deep` is DeepState already bought.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct YieldPos {
+    pub yielding: Uint128,
+    pub index: Uint256,
+    pub pending_uluna: Uint128,
+    pub epoch: u64,
+    pub pending_deep: Uint128,
+}
+
+pub fn bump_yield_index(
+    index: Uint256,
+    incoming: Uint128,
+    total_yielding: Uint128,
+) -> StdResult<Uint256> {
+    if incoming.is_zero() || total_yielding.is_zero() {
+        return Ok(index);
+    }
+    let delta = Uint256::from(incoming)
+        .checked_mul(index_scale())?
+        .checked_div(Uint256::from(total_yielding))?;
+    index
+        .checked_add(delta)
+        .map_err(|err| StdError::msg(err.to_string()))
+}
+
+pub fn uluna_slice(yielding: Uint128, from: Uint256, to: Uint256) -> StdResult<Uint128> {
+    if yielding.is_zero() || to <= from {
+        return Ok(Uint128::zero());
+    }
+    let delta = to
+        .checked_sub(from)
+        .map_err(|err| StdError::msg(err.to_string()))?;
+    let accrued = Uint256::from(yielding)
+        .checked_mul(delta)?
+        .checked_div(index_scale())?;
+    Uint128::try_from(accrued).map_err(StdError::msg)
+}
+
+/// Convert yield that already has a swap. The open tail after the last epoch is returned, not stored.
+pub fn project_yield(
+    mut pos: YieldPos,
+    global_index: Uint256,
+    epochs: &[RewardEpoch],
+) -> StdResult<(YieldPos, Uint128)> {
+    for epoch in epochs {
+        if epoch.uluna_index < pos.index {
+            pos.epoch += 1;
+            continue;
+        }
+        let accrued = pos
+            .pending_uluna
+            .checked_add(uluna_slice(pos.yielding, pos.index, epoch.uluna_index)?)?;
+        if !epoch.gross.is_zero() && !epoch.deep.is_zero() && !accrued.is_zero() {
+            let deep = accrued.checked_multiply_ratio(epoch.deep, epoch.gross)?;
+            pos.pending_deep = pos.pending_deep.checked_add(deep)?;
+        }
+        pos.pending_uluna = Uint128::zero();
+        pos.index = epoch.uluna_index;
+        pos.epoch += 1;
+    }
+    let tail = uluna_slice(pos.yielding, pos.index, global_index)?;
+    Ok((pos, tail))
+}
+
+/// Lock yield earned so far, then the caller may change `yielding`.
+pub fn freeze_yield(
+    pos: YieldPos,
+    global_index: Uint256,
+    epochs: &[RewardEpoch],
+) -> StdResult<YieldPos> {
+    let (mut pos, tail) = project_yield(pos, global_index, epochs)?;
+    pos.pending_uluna = pos.pending_uluna.checked_add(tail)?;
+    if global_index < pos.index {
+        return Err(StdError::msg("yield index went backwards"));
+    }
+    pos.index = global_index;
+    Ok(pos)
 }

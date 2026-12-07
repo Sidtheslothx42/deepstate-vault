@@ -64,6 +64,6 @@ The validator check is the prefix `terravaloper1`, a length of 40 to 90, and low
 }
 ```
 
-Nothing is staked until the first `deposit` with `uluna` attached. That deposit mints 1 share per uluna. There is no dead-share mint. A later deposit prices shares off the live delegation minus luna already queued, so a slash is shared and a queued exit is not sold to the next depositor. If that backing is fully slashed while shares still exist, new deposits revert.
+Nothing is staked until the first `deposit` with `uluna` attached. That deposit mints 1 share per uluna. There is no dead-share mint. A later deposit prices shares off the live delegation minus luna already queued, so a slash is shared and a queued exit is not sold to the next depositor. If that backing is fully slashed while shares still exist, new deposits revert. DeepState is earned only while that depositor's LUNA is still delegated: not before the deposit lands, and not after its batch undelegates.
 
 Worked fee, using the same integers as the contract: 100 LUNA of rewards at 10% sends 10 LUNA to the treasury and buys DeepState with 90 LUNA. The batch queue, the reward snapshot, the keeper floor, and four limits that are still trusted behaviour are in the [contract README](contracts/deepstate-vault/README.md).
