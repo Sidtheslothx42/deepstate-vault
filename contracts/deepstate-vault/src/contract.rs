@@ -4,8 +4,9 @@
 //! phoenix-1 allows only 7 unbonding entries per delegator and validator.
 //! A delegate or undelegate auto-pays pending rewards; the balance around that
 //! message is what gets added to `reward_float`, and only for LUNA that was
-//! already delegated. Harvest spends the float and is callable only by the keeper,
-//! with an absolute `min_deepstate` floor. Earning stops when that LUNA is undelegated.
+//! already delegated. A direct-pool harvest is permissionless and cannot fill
+//! more than 1% under the 30-minute Astroport average. A router hop stays
+//! keeper-only. Earning stops when that LUNA is undelegated.
 
 use cosmwasm_std::{
     coin, to_json_binary, BankMsg, CosmosMsg, Decimal, Deps, DepsMut, Env, Event, MessageInfo,
@@ -17,13 +18,14 @@ use cw2::set_contract_version;
 use crate::astroport::{
     pool_matches, validate_route, Asset, AssetInfo, BalanceResponse, Cw20ExecuteMsg, Cw20QueryMsg,
     PairExecuteMsg, PairInfoResponse, PairQueryMsg, RouterExecuteMsg, RouterQueryMsg,
-    SimulateSwapOperationsResponse, SimulationResponse, SwapOperation,
+    SimulateSwapOperationsResponse, SimulationResponse, SwapOperation, CumulativePricesResponse,
 };
 use crate::error::ContractError;
 use crate::math::{
-    bump_yield_index, freeze_yield, luna_for_shares, project_yield, rewards_from_staking,
-    shares_for_deposit, split_fee, RewardEpoch, YieldPos, DEFAULT_UNBONDING_PERIOD, LUNA_DENOM,
-    MAX_CHAIN_UNBONDING_ENTRIES, MAX_FEE_BPS, MAX_UNBONDINGS_PER_USER, MAX_UNBONDING_PERIOD,
+    bump_yield_index, fair_active, freeze_yield, luna_for_shares, project_yield,
+    rewards_from_staking, shares_for_deposit, split_fee, RewardEpoch, YieldPos,
+    DEFAULT_UNBONDING_PERIOD, LUNA_DENOM, MAX_CHAIN_UNBONDING_ENTRIES, MAX_FEE_BPS,
+    MAX_UNBONDINGS_PER_USER, MAX_UNBONDING_PERIOD, TWAP_DISCOUNT_BPS, TWAP_PRECISION, TWAP_WINDOW,
     UNBONDING_BATCH_INTERVAL,
 };
 use crate::msg::{
@@ -31,12 +33,12 @@ use crate::msg::{
     StateResponse, UnbondingResponse, UnbondingsResponse, UserResponse,
 };
 use crate::state::{
-    BalanceSnapshot, CloseYield, Config, QueuedWithdrawal, Unbonding, UnbondingBatch, UserStake,
-    VaultState, BATCHES, BATCH_CURSOR, CLOSING, CLOSING_COUNT, CONFIG, EPOCHS, HARVEST_GROSS,
-    HARVEST_LOCK, HARVEST_MIN, LAST_BATCH_TIME, LIQUID_RESERVED, MATURED_CURSOR, NEXT_BATCH_ID,
-    NEXT_EPOCH, NEXT_QUEUE_ID, NEXT_UNBONDING_ID, PRINCIPAL_LIABILITY, QUEUE, QUEUE_HEAD,
-    QUEUED_LUNA, REWARD_FLOAT, SNAPSHOT, STATE, TOTAL_YIELDING, UNBONDINGS, USERS, USER_QUEUE,
-    USER_UNBONDINGS,
+    BalanceSnapshot, CloseYield, Config, QueuedWithdrawal, TwapObservation, Unbonding,
+    UnbondingBatch, UserStake, VaultState, ACTIVE_STAKE, BATCHES, BATCH_CURSOR, CLOSING,
+    CLOSING_COUNT, CONFIG, EPOCHS, HARVEST_GROSS, HARVEST_LOCK, HARVEST_MIN, LAST_BATCH_TIME,
+    LIQUID_RESERVED, MATURED_CURSOR, NEXT_BATCH_ID, NEXT_EPOCH, NEXT_QUEUE_ID, NEXT_UNBONDING_ID,
+    PRINCIPAL_LIABILITY, QUEUE, QUEUE_HEAD, QUEUED_LUNA, REWARD_FLOAT, SNAPSHOT, STATE,
+    TOTAL_YIELDING, TWAP, UNBONDINGS, USERS, USER_QUEUE, USER_UNBONDINGS,
 };
 
 const CONTRACT_NAME: &str = "crates.io:deepstate-vault";
@@ -49,7 +51,7 @@ const UNDELEGATE_REPLY_ID: u64 = 4;
 #[cfg_attr(not(feature = "library"), cosmwasm_std::entry_point)]
 pub fn instantiate(
     deps: DepsMut,
-    _env: Env,
+    env: Env,
     _info: MessageInfo,
     msg: InstantiateMsg,
 ) -> Result<Response, ContractError> {
@@ -69,6 +71,7 @@ pub fn instantiate(
     NEXT_QUEUE_ID.save(deps.storage, &0)?;
     QUEUE_HEAD.save(deps.storage, &0)?;
     QUEUED_LUNA.save(deps.storage, &Uint128::zero())?;
+    ACTIVE_STAKE.save(deps.storage, &Uint128::zero())?;
     LAST_BATCH_TIME.save(deps.storage, &0)?;
     NEXT_BATCH_ID.save(deps.storage, &0)?;
     BATCH_CURSOR.save(deps.storage, &0)?;
@@ -92,6 +95,14 @@ pub fn instantiate(
     HARVEST_LOCK.save(deps.storage, &false)?;
     HARVEST_MIN.save(deps.storage, &Uint128::zero())?;
     HARVEST_GROSS.save(deps.storage, &Uint128::zero())?;
+    let cumulative = read_twap_cumulative(deps.as_ref(), &config)?;
+    TWAP.save(
+        deps.storage,
+        &TwapObservation {
+            cumulative,
+            updated_at: env.block.time.seconds(),
+        },
+    )?;
 
     Ok(Response::new()
         .add_attribute("action", "instantiate")
@@ -144,9 +155,7 @@ pub fn execute(
             keeper,
         ),
         ExecuteMsg::UpdateAdmin { admin } => execute_update_admin(deps, info, admin),
-        ExecuteMsg::AcknowledgeShortfall { id, new_amount } => {
-            execute_acknowledge_shortfall(deps, env, info, id, new_amount)
-        }
+        ExecuteMsg::SettleShortfall {} => execute_settle_shortfall(deps, env, info),
     }
 }
 
@@ -198,8 +207,10 @@ fn execute_deposit(
     if config.deposits_paused {
         return Err(ContractError::DepositsPaused);
     }
+    ensure_active_validator(deps.as_ref(), &config.validator)?;
     let amount = must_pay_uluna(&info)?;
-    accrue_matured(deps.storage, env.block.time.seconds())?;
+    settle_due(deps.branch(), &env)?;
+    sync_slash(deps.branch(), &env)?;
 
     let mut state = STATE.load(deps.storage)?;
     // Queued stake is still delegated. Price new shares on what is left.
@@ -248,7 +259,7 @@ fn execute_deposit(
 }
 
 fn execute_withdraw(
-    deps: DepsMut,
+    mut deps: DepsMut,
     env: Env,
     info: MessageInfo,
     shares: Uint128,
@@ -261,7 +272,8 @@ fn execute_withdraw(
     if shares.is_zero() {
         return Err(ContractError::ZeroAmount);
     }
-    accrue_matured(deps.storage, env.block.time.seconds())?;
+    settle_due(deps.branch(), &env)?;
+    sync_slash(deps.branch(), &env)?;
 
     let mut state = STATE.load(deps.storage)?;
     let mut user = load_user(deps.storage, &info.sender)?;
@@ -270,16 +282,19 @@ fn execute_withdraw(
     }
 
     let supply_before = state.total_shares;
-    let backing = share_backing(deps.as_ref(), &env.contract.address, &config.validator)?;
+    let backing = ACTIVE_STAKE.load(deps.storage)?;
     let luna = luna_for_shares(shares, supply_before, backing)?;
     if luna.is_zero() {
         return Err(ContractError::ZeroAmount);
     }
+    let yield_stop = user.yielding.checked_multiply_ratio(shares, user.shares)?;
 
     user.shares = user.shares.checked_sub(shares)?;
     state.total_shares = state.total_shares.checked_sub(shares)?;
     USERS.save(deps.storage, &info.sender, &user)?;
     STATE.save(deps.storage, &state)?;
+    let active = ACTIVE_STAKE.load(deps.storage)?;
+    ACTIVE_STAKE.save(deps.storage, &active.checked_sub(luna)?)?;
 
     let mut queued_ids = USER_QUEUE
         .may_load(deps.storage, &info.sender)?
@@ -298,6 +313,7 @@ fn execute_withdraw(
             id,
             owner: info.sender.clone(),
             amount: luna,
+            yield_stop,
         },
     )?;
     queued_ids.push(id);
@@ -324,7 +340,8 @@ fn execute_process_queue(
     no_funds(&info)?;
     let config = CONFIG.load(deps.storage)?;
     let now = env.block.time.seconds();
-    accrue_matured(deps.storage, now)?;
+    settle_due(deps.branch(), &env)?;
+    sync_slash(deps.branch(), &env)?;
     let open = sweep_batches(deps.storage, now)?;
     let last = LAST_BATCH_TIME.load(deps.storage)?;
     if last != 0 && now < last.saturating_add(UNBONDING_BATCH_INTERVAL) {
@@ -344,7 +361,7 @@ fn execute_process_queue(
     }
     let actual = min_u128(queued_total, delegated);
     let mut entries = drain_queue(deps.storage)?;
-    let yield_stops: Vec<Uint128> = entries.iter().map(|entry| entry.amount).collect();
+    let yield_stops: Vec<Uint128> = entries.iter().map(|entry| entry.yield_stop).collect();
     scale_queue(&mut entries, actual, queued_total)?;
     QUEUED_LUNA.save(deps.storage, &Uint128::zero())?;
 
@@ -352,6 +369,7 @@ fn execute_process_queue(
         .checked_add(config.unbonding_period)
         .ok_or_else(|| StdError::msg("unbonding time overflow"))?;
     let mut released = Uint128::zero();
+    let first_id = NEXT_UNBONDING_ID.load(deps.storage)?;
     CLOSING_COUNT.save(deps.storage, &0)?;
     for (entry, yield_stop) in entries.into_iter().zip(yield_stops) {
         drop_queued_id(deps.storage, &entry.owner, entry.id)?;
@@ -392,18 +410,26 @@ fn execute_process_queue(
     }
 
     let batch_id = NEXT_BATCH_ID.load(deps.storage)?;
+    let next_unbonding = NEXT_UNBONDING_ID.load(deps.storage)?;
     BATCHES.save(
         deps.storage,
         batch_id,
         &UnbondingBatch {
             id: batch_id,
             completion_time: completion,
+            released,
+            recognized: Uint128::zero(),
+            first_id,
+            next_id: next_unbonding,
         },
     )?;
     NEXT_BATCH_ID.save(deps.storage, &(batch_id + 1))?;
     LAST_BATCH_TIME.save(deps.storage, &now)?;
     let liability = PRINCIPAL_LIABILITY.load(deps.storage)?;
     PRINCIPAL_LIABILITY.save(deps.storage, &liability.checked_add(released)?)?;
+    if released.is_zero() {
+        return Err(ContractError::FullySlashed);
+    }
     save_snapshot(
         deps.branch(),
         &env,
@@ -430,13 +456,13 @@ fn execute_process_queue(
 }
 
 fn execute_withdraw_unbonded(
-    deps: DepsMut,
+    mut deps: DepsMut,
     env: Env,
     info: MessageInfo,
 ) -> Result<Response, ContractError> {
     no_funds(&info)?;
+    settle_due(deps.branch(), &env)?;
     let now = env.block.time.seconds();
-    accrue_matured(deps.storage, now)?;
 
     let ids = USER_UNBONDINGS
         .may_load(deps.storage, &info.sender)?
@@ -444,32 +470,37 @@ fn execute_withdraw_unbonded(
     let mut still = Vec::new();
     let mut owed = Uint128::zero();
     let mut releasing = Vec::new();
+    let mut waiting = false;
     for id in ids {
         let entry = UNBONDINGS.load(deps.storage, id)?;
         if entry.owner != info.sender {
             return Err(ContractError::Unauthorized);
         }
-        if entry.completion_time <= now {
-            owed = owed.checked_add(entry.amount)?;
-            releasing.push(id);
-        } else {
+        if entry.completion_time > now {
             still.push(id);
+            continue;
         }
+        let batch = batch_for(deps.storage, id)?;
+        if !batch_payable(&batch) {
+            waiting = true;
+            still.push(id);
+            continue;
+        }
+        owed = owed.checked_add(entry.amount)?;
+        releasing.push(id);
     }
     if owed.is_zero() {
-        return Err(ContractError::NothingToRelease);
+        return Err(if waiting {
+            ContractError::UnbondingNotReleased
+        } else {
+            ContractError::NothingToRelease
+        });
     }
 
-    let balance = uluna_balance(deps.as_ref(), &env.contract.address)?;
     let reserved = LIQUID_RESERVED.load(deps.storage)?;
-    let float = REWARD_FLOAT.load(deps.storage)?;
-    // Rewards stay in the float. What remains is principal (and donations).
-    let principal_cash = balance.saturating_sub(float);
-    let available = min_u128(principal_cash, reserved);
-    if available < owed {
+    if reserved < owed {
         return Err(ContractError::UnbondingNotReleased);
     }
-
     for id in &releasing {
         UNBONDINGS.remove(deps.storage, *id);
     }
@@ -498,11 +529,16 @@ fn execute_harvest(
 ) -> Result<Response, ContractError> {
     no_funds(&info)?;
     let config = CONFIG.load(deps.storage)?;
-    if info.sender != config.keeper {
-        return Err(ContractError::NotKeeper);
-    }
-    if min_deepstate.is_zero() {
-        return Err(ContractError::MinReceiveRequired);
+    let direct = config.swap_operations.is_empty();
+    if !direct {
+        if info.sender != config.keeper {
+            return Err(ContractError::NotKeeper);
+        }
+        if min_deepstate.is_zero() {
+            return Err(ContractError::MinReceiveRequired);
+        }
+    } else if !twap_window_open(deps.storage, env.block.time.seconds())? {
+        return Err(ContractError::TwapNotReady);
     }
     if config.harvest_paused {
         return Err(ContractError::HarvestPaused);
@@ -510,7 +546,7 @@ fn execute_harvest(
     if HARVEST_LOCK.load(deps.storage)? {
         return Err(ContractError::HarvestInProgress);
     }
-    accrue_matured(deps.storage, env.block.time.seconds())?;
+    settle_due(deps.branch(), &env)?;
     let pending = staking_rewards(deps.as_ref(), &env.contract.address, &config.validator)?;
     if pending.is_zero() {
         return distribute_liquid_rewards(deps, env, min_deepstate);
@@ -567,15 +603,15 @@ fn after_staking(mut deps: DepsMut, env: Env, msg: Reply) -> Result<Response, Co
 }
 
 fn distribute_liquid_rewards(
-    deps: DepsMut,
+    mut deps: DepsMut,
     env: Env,
     min_deepstate: Uint128,
 ) -> Result<Response, ContractError> {
+    settle_due(deps.branch(), &env)?;
     let config = CONFIG.load(deps.storage)?;
-    let balance = uluna_balance(deps.as_ref(), &env.contract.address)?;
     let principal = PRINCIPAL_LIABILITY.load(deps.storage)?;
     let float = REWARD_FLOAT.load(deps.storage)?;
-    let gross = min_u128(float, balance.saturating_sub(principal));
+    let gross = harvestable(deps.as_ref(), &env)?;
 
     if gross < config.min_harvest || gross.is_zero() {
         HARVEST_LOCK.save(deps.storage, &false)?;
@@ -613,12 +649,17 @@ fn distribute_liquid_rewards(
     }
 
     HARVEST_GROSS.save(deps.storage, &gross)?;
+    let floor = if config.swap_operations.is_empty() {
+        twap_floor(deps.branch(), &env, &config, swap_amount)?
+    } else {
+        min_deepstate
+    };
     let swap = build_swap(
         deps.as_ref(),
         &config,
         swap_amount,
         &env.contract.address,
-        min_deepstate,
+        floor,
     )?;
     Ok(response.add_submessage(SubMsg::reply_on_success(swap, SWAP_REPLY_ID)))
 }
@@ -795,49 +836,14 @@ fn execute_update_config(
         .add_attribute("treasury", config.treasury))
 }
 
-fn execute_acknowledge_shortfall(
-    deps: DepsMut,
-    _env: Env,
+fn execute_settle_shortfall(
+    mut deps: DepsMut,
+    env: Env,
     info: MessageInfo,
-    id: u64,
-    new_amount: Uint128,
 ) -> Result<Response, ContractError> {
     no_funds(&info)?;
-    let config = CONFIG.load(deps.storage)?;
-    only_admin(&info, &config)?;
-
-    let mut entry = UNBONDINGS
-        .may_load(deps.storage, id)?
-        .ok_or(ContractError::UnbondingNotFound)?;
-    if new_amount >= entry.amount {
-        return Err(ContractError::InvalidShortfall);
-    }
-    let diff = entry.amount.checked_sub(new_amount)?;
-    let cursor = MATURED_CURSOR.load(deps.storage)?;
-    if id < cursor {
-        let reserved = LIQUID_RESERVED.load(deps.storage)?;
-        LIQUID_RESERVED.save(deps.storage, &reserved.checked_sub(diff)?)?;
-    }
-    let liability = PRINCIPAL_LIABILITY.load(deps.storage)?;
-    PRINCIPAL_LIABILITY.save(deps.storage, &liability.checked_sub(diff)?)?;
-
-    if new_amount.is_zero() {
-        UNBONDINGS.remove(deps.storage, id);
-        let mut ids = USER_UNBONDINGS
-            .may_load(deps.storage, &entry.owner)?
-            .unwrap_or_default();
-        ids.retain(|open| *open != id);
-        USER_UNBONDINGS.save(deps.storage, &entry.owner, &ids)?;
-    } else {
-        entry.amount = new_amount;
-        UNBONDINGS.save(deps.storage, id, &entry)?;
-    }
-
-    Ok(Response::new()
-        .add_attribute("action", "acknowledge_shortfall")
-        .add_attribute("unbonding_id", id.to_string())
-        .add_attribute("new_amount", new_amount)
-        .add_attribute("written_off", diff))
+    settle_due(deps.branch(), &env)?;
+    Ok(Response::new().add_attribute("action", "settle_shortfall"))
 }
 
 fn query_config(deps: Deps) -> StdResult<ConfigResponse> {
@@ -883,7 +889,7 @@ fn query_state(deps: Deps, env: Env) -> StdResult<StateResponse> {
         principal_liability: principal,
         reward_float: float,
         uluna_balance: balance,
-        harvestable_uluna: min_u128(float, balance.saturating_sub(principal)),
+        harvestable_uluna: harvestable(deps, &env)?,
         deepstate_balance: deepstate,
         queued_luna: QUEUED_LUNA.load(deps.storage)?,
         open_unbonding_batches: open_batches(deps.storage, env.block.time.seconds())?,
@@ -1000,8 +1006,8 @@ fn build_swap(
         if sim.return_amount < min_out {
             return Err(ContractError::Slippage);
         }
-        // belief_price = offer / min_out and max_spread = 0, so the pool
-        // cannot fill below the keeper's floor even if the spot was just pumped.
+        // belief_price = offer / floor and max_spread = 0. On a direct pool the
+        // floor is the 30-minute average minus 1%. On a router it is min_deepstate.
         let msg = PairExecuteMsg::Swap {
             offer_asset: offer,
             ask_asset_info: Some(AssetInfo::Token {
@@ -1061,10 +1067,302 @@ fn transfer_deepstate(
     })
 }
 
-fn share_backing(deps: Deps, contract: &cosmwasm_std::Addr, validator: &str) -> StdResult<Uint128> {
-    let delegated = delegated_amount(deps, contract, validator)?;
+fn ensure_active_validator(deps: Deps, validator: &str) -> Result<(), ContractError> {
+    if deps.querier.query_validator(validator)?.is_none() {
+        return Err(ContractError::ValidatorInactive);
+    }
+    Ok(())
+}
+
+fn settle_due(deps: DepsMut, env: &Env) -> Result<(), ContractError> {
+    let config = CONFIG.load(deps.storage)?;
+    let now = env.block.time.seconds();
+    let grace = config.unbonding_period;
+    let next = NEXT_BATCH_ID.load(deps.storage)?;
+    for id in 0..next {
+        let Some(mut batch) = BATCHES.may_load(deps.storage, id)? else {
+            continue;
+        };
+        if batch.completion_time > now {
+            break;
+        }
+        if batch.released.is_zero() || batch.recognized >= batch.released {
+            continue;
+        }
+        let unpaid = batch.released.checked_sub(batch.recognized)?;
+        let spare = principal_spare(deps.as_ref(), env)?;
+        if spare >= unpaid {
+            batch.recognized = batch.released;
+            let reserved = LIQUID_RESERVED.load(deps.storage)?.checked_add(unpaid)?;
+            LIQUID_RESERVED.save(deps.storage, &reserved)?;
+            BATCHES.save(deps.storage, id, &batch)?;
+            continue;
+        }
+        if !spare.is_zero() {
+            let final_cash = batch.recognized.checked_add(spare)?;
+            haircut_batch(deps.storage, &batch, final_cash)?;
+            let reserved = LIQUID_RESERVED.load(deps.storage)?.checked_add(spare)?;
+            LIQUID_RESERVED.save(deps.storage, &reserved)?;
+            let liability = PRINCIPAL_LIABILITY.load(deps.storage)?;
+            PRINCIPAL_LIABILITY.save(
+                deps.storage,
+                &liability.checked_sub(unpaid.checked_sub(spare)?)?,
+            )?;
+            batch.released = final_cash;
+            batch.recognized = final_cash;
+            BATCHES.save(deps.storage, id, &batch)?;
+            continue;
+        }
+        if now >= batch.completion_time.saturating_add(grace) {
+            haircut_batch(deps.storage, &batch, batch.recognized)?;
+            let liability = PRINCIPAL_LIABILITY.load(deps.storage)?;
+            PRINCIPAL_LIABILITY.save(deps.storage, &liability.checked_sub(unpaid)?)?;
+            batch.released = batch.recognized;
+            BATCHES.save(deps.storage, id, &batch)?;
+            continue;
+        }
+        break;
+    }
+    Ok(())
+}
+
+fn haircut_batch(
+    storage: &mut dyn Storage,
+    batch: &UnbondingBatch,
+    final_cash: Uint128,
+) -> StdResult<()> {
+    let mut entries = Vec::new();
+    for id in batch.first_id..batch.next_id {
+        if let Some(entry) = UNBONDINGS.may_load(storage, id)? {
+            entries.push(entry);
+        }
+    }
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let owed = entries.iter().try_fold(Uint128::zero(), |acc, entry| {
+        acc.checked_add(entry.amount)
+    })?;
+    let mut remaining = final_cash;
+    let last = entries.len() - 1;
+    for (index, entry) in entries.iter_mut().enumerate() {
+        let scaled = if index == last || owed.is_zero() {
+            remaining
+        } else {
+            min_u128(entry.amount.multiply_ratio(final_cash, owed), remaining)
+        };
+        entry.amount = scaled;
+        remaining = remaining.checked_sub(scaled)?;
+        if entry.amount.is_zero() {
+            UNBONDINGS.remove(storage, entry.id);
+            let mut ids = USER_UNBONDINGS
+                .may_load(storage, &entry.owner)?
+                .unwrap_or_default();
+            ids.retain(|open| *open != entry.id);
+            USER_UNBONDINGS.save(storage, &entry.owner, &ids)?;
+        } else {
+            UNBONDINGS.save(storage, entry.id, entry)?;
+        }
+    }
+    Ok(())
+}
+
+fn principal_spare(deps: Deps, env: &Env) -> StdResult<Uint128> {
+    let balance = uluna_balance(deps, &env.contract.address)?;
+    let float = REWARD_FLOAT.load(deps.storage)?;
+    let reserved = LIQUID_RESERVED.load(deps.storage)?;
+    Ok(balance.saturating_sub(float).saturating_sub(reserved))
+}
+
+fn harvestable(deps: Deps, env: &Env) -> StdResult<Uint128> {
+    let balance = uluna_balance(deps, &env.contract.address)?;
+    let float = REWARD_FLOAT.load(deps.storage)?;
+    let reserved = LIQUID_RESERVED.load(deps.storage)?;
+    let liability = PRINCIPAL_LIABILITY.load(deps.storage)?;
+    let spare = balance.saturating_sub(float).saturating_sub(reserved);
+    let in_flight = liability.saturating_sub(reserved);
+    let held = min_u128(spare, in_flight);
+    Ok(min_u128(
+        float,
+        balance.saturating_sub(reserved).saturating_sub(held),
+    ))
+}
+
+fn batch_for(storage: &dyn Storage, unbonding_id: u64) -> StdResult<UnbondingBatch> {
+    let next = NEXT_BATCH_ID.load(storage)?;
+    for id in 0..next {
+        if let Some(batch) = BATCHES.may_load(storage, id)? {
+            if unbonding_id >= batch.first_id && unbonding_id < batch.next_id {
+                return Ok(batch);
+            }
+        }
+    }
+    Err(StdError::msg("unbonding batch missing"))
+}
+
+fn batch_payable(batch: &UnbondingBatch) -> bool {
+    !batch.released.is_zero() && batch.recognized >= batch.released
+}
+
+fn sync_slash(deps: DepsMut, env: &Env) -> Result<(), ContractError> {
+    let config = CONFIG.load(deps.storage)?;
+    let live = delegated_amount(deps.as_ref(), &env.contract.address, &config.validator)?;
+    let active = ACTIVE_STAKE.load(deps.storage)?;
     let queued = QUEUED_LUNA.load(deps.storage)?;
-    Ok(delegated.saturating_sub(queued))
+    let book = active.checked_add(queued)?;
+    if book.is_zero() || live >= book {
+        return Ok(());
+    }
+    if live.is_zero() {
+        wipe_queue(deps.storage)?;
+        ACTIVE_STAKE.save(deps.storage, &Uint128::zero())?;
+        QUEUED_LUNA.save(deps.storage, &Uint128::zero())?;
+        return Ok(());
+    }
+    let new_queued = if queued.is_zero() {
+        Uint128::zero()
+    } else {
+        queued.multiply_ratio(live, book)
+    };
+    let new_active = live.checked_sub(new_queued)?;
+    if !queued.is_zero() {
+        scale_stored_queue(deps.storage, new_queued, queued)?;
+    }
+    ACTIVE_STAKE.save(deps.storage, &new_active)?;
+    QUEUED_LUNA.save(deps.storage, &new_queued)?;
+    Ok(())
+}
+
+fn scale_stored_queue(storage: &mut dyn Storage, actual: Uint128, queued: Uint128) -> StdResult<()> {
+    let mut cursor = QUEUE_HEAD.load(storage)?;
+    let end = NEXT_QUEUE_ID.load(storage)?;
+    let mut entries = Vec::new();
+    let mut indexes = Vec::new();
+    while cursor < end {
+        if let Some(entry) = QUEUE.may_load(storage, cursor)? {
+            entries.push(entry);
+            indexes.push(cursor);
+        }
+        cursor += 1;
+    }
+    scale_queue(&mut entries, actual, queued)?;
+    for (index, entry) in indexes.into_iter().zip(entries) {
+        QUEUE.save(storage, index, &entry)?;
+    }
+    Ok(())
+}
+
+fn wipe_queue(storage: &mut dyn Storage) -> Result<(), ContractError> {
+    let mut cursor = QUEUE_HEAD.load(storage)?;
+    let end = NEXT_QUEUE_ID.load(storage)?;
+    while cursor < end {
+        if let Some(entry) = QUEUE.may_load(storage, cursor)? {
+            stop_yield(storage, &entry.owner, entry.yield_stop)?;
+            drop_queued_id(storage, &entry.owner, entry.id)?;
+            QUEUE.remove(storage, cursor);
+        }
+        cursor += 1;
+    }
+    QUEUE_HEAD.save(storage, &end)?;
+    Ok(())
+}
+
+fn stop_yield(
+    storage: &mut dyn Storage,
+    owner: &cosmwasm_std::Addr,
+    amount: Uint128,
+) -> Result<(), ContractError> {
+    if amount.is_zero() {
+        return Ok(());
+    }
+    let mut stake = load_user(storage, owner)?;
+    let epochs = load_epochs(storage, stake.epoch)?;
+    let global = STATE.load(storage)?.reward_index;
+    let mut pos = freeze_yield(pos_of(&stake), global, &epochs)?;
+    let stop = min_u128(amount, pos.yielding);
+    pos.yielding = pos.yielding.checked_sub(stop)?;
+    write_pos(&mut stake, pos);
+    USERS.save(storage, owner, &stake)?;
+    let total = TOTAL_YIELDING.load(storage)?;
+    TOTAL_YIELDING.save(storage, &total.checked_sub(min_u128(stop, total))?)?;
+    Ok(())
+}
+
+fn twap_window_open(storage: &dyn Storage, now: u64) -> StdResult<bool> {
+    let observed = TWAP.load(storage)?;
+    Ok(now >= observed.updated_at.saturating_add(TWAP_WINDOW))
+}
+
+fn read_twap_cumulative(deps: Deps, config: &Config) -> Result<Uint128, ContractError> {
+    let quote: CumulativePricesResponse = deps.querier.query_wasm_smart(
+        &config.astroport_pool,
+        &PairQueryMsg::CumulativePrices {},
+    )?;
+    uluna_deepstate_cumulative(&quote.cumulative_prices, config.deepstate_token.as_str())
+}
+
+fn uluna_deepstate_cumulative(
+    prices: &[(AssetInfo, AssetInfo, Uint128)],
+    deepstate: &str,
+) -> Result<Uint128, ContractError> {
+    for (offer, ask, cumulative) in prices {
+        let offer_luna = matches!(offer, AssetInfo::NativeToken { denom } if denom == LUNA_DENOM);
+        let ask_deep = matches!(ask, AssetInfo::Token { contract_addr } if contract_addr == deepstate);
+        if offer_luna && ask_deep {
+            return Ok(*cumulative);
+        }
+    }
+    Err(ContractError::InvalidPool)
+}
+
+fn twap_floor(
+    deps: DepsMut,
+    env: &Env,
+    config: &Config,
+    offer: Uint128,
+) -> Result<Uint128, ContractError> {
+    let now = env.block.time.seconds();
+    let current = read_twap_cumulative(deps.as_ref(), config)?;
+    let stored = TWAP.load(deps.storage)?;
+    if now < stored.updated_at.saturating_add(TWAP_WINDOW) {
+        return Err(ContractError::TwapNotReady);
+    }
+    if current < stored.cumulative || now <= stored.updated_at {
+        TWAP.save(
+            deps.storage,
+            &TwapObservation {
+                cumulative: current,
+                updated_at: now,
+            },
+        )?;
+        return Err(ContractError::TwapNotReady);
+    }
+    let elapsed = Uint128::new(u128::from(now - stored.updated_at));
+    let delta = current.checked_sub(stored.cumulative)?;
+    let denom = elapsed.checked_mul(Uint128::new(TWAP_PRECISION))?;
+    if denom.is_zero() || delta.is_zero() {
+        return Err(ContractError::NoLiquidity);
+    }
+    let expected = offer.checked_multiply_ratio(delta, denom)?;
+    let min_out = expected.checked_multiply_ratio(10_000u128 - TWAP_DISCOUNT_BPS, 10_000u128)?;
+    if min_out.is_zero() {
+        return Err(ContractError::MinReceiveRequired);
+    }
+    TWAP.save(
+        deps.storage,
+        &TwapObservation {
+            cumulative: current,
+            updated_at: now,
+        },
+    )?;
+    Ok(min_out)
+}
+
+fn share_backing(deps: Deps, contract: &cosmwasm_std::Addr, validator: &str) -> StdResult<Uint128> {
+    let live = delegated_amount(deps, contract, validator)?;
+    let active = ACTIVE_STAKE.load(deps.storage)?;
+    let queued = QUEUED_LUNA.load(deps.storage)?;
+    Ok(fair_active(live, active, queued))
 }
 
 fn save_snapshot(
@@ -1121,6 +1419,8 @@ fn reweight_after_staking(deps: DepsMut) -> Result<(), ContractError> {
         USERS.save(deps.storage, &user, &stake)?;
         let total = TOTAL_YIELDING.load(deps.storage)?.checked_add(snap.deposit_amount)?;
         TOTAL_YIELDING.save(deps.storage, &total)?;
+        let active = ACTIVE_STAKE.load(deps.storage)?.checked_add(snap.deposit_amount)?;
+        ACTIVE_STAKE.save(deps.storage, &active)?;
     }
     if snap.stop_yielding {
         let count = CLOSING_COUNT.load(deps.storage)?;
@@ -1193,11 +1493,7 @@ fn sweep_batches(storage: &mut dyn Storage, now: u64) -> StdResult<u64> {
     while cursor < next {
         match BATCHES.may_load(storage, cursor)? {
             Some(batch) if batch.completion_time > now => break,
-            Some(_) => {
-                BATCHES.remove(storage, cursor);
-                cursor += 1;
-            }
-            None => cursor += 1,
+            Some(_) | None => cursor += 1,
         }
     }
     BATCH_CURSOR.save(storage, &cursor)?;
@@ -1271,26 +1567,11 @@ fn user_queued(storage: &dyn Storage, owner: &cosmwasm_std::Addr) -> StdResult<V
     Ok(rows)
 }
 
-fn accrue_matured(storage: &mut dyn Storage, now: u64) -> StdResult<()> {
-    let mut cursor = MATURED_CURSOR.load(storage)?;
-    let next_id = NEXT_UNBONDING_ID.load(storage)?;
-    let mut reserved = LIQUID_RESERVED.load(storage)?;
-    while cursor < next_id {
-        match UNBONDINGS.may_load(storage, cursor)? {
-            Some(entry) if entry.completion_time > now => break,
-            Some(entry) => {
-                reserved = reserved.checked_add(entry.amount)?;
-                cursor += 1;
-            }
-            None => cursor += 1,
-        }
-    }
-    MATURED_CURSOR.save(storage, &cursor)?;
-    LIQUID_RESERVED.save(storage, &reserved)?;
-    Ok(())
-}
-
-fn user_unbondings(storage: &dyn Storage, owner: &cosmwasm_std::Addr, now: u64) -> StdResult<Vec<UnbondingResponse>> {
+fn user_unbondings(
+    storage: &dyn Storage,
+    owner: &cosmwasm_std::Addr,
+    now: u64,
+) -> StdResult<Vec<UnbondingResponse>> {
     let ids = USER_UNBONDINGS
         .may_load(storage, owner)?
         .unwrap_or_default();

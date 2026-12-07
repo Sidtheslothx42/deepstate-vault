@@ -65,9 +65,6 @@ pub enum ContractError {
     #[error("unbonding entry not found")]
     UnbondingNotFound,
 
-    #[error("shortfall acknowledgement must reduce the recorded amount")]
-    InvalidShortfall,
-
     #[error("nothing to claim")]
     NothingToClaim,
 
@@ -100,6 +97,12 @@ pub enum ContractError {
 
     #[error("validator must be a terravaloper address")]
     InvalidValidator,
+
+    #[error("validator is not in the active set")]
+    ValidatorInactive,
+
+    #[error("direct-pool price is younger than 30 minutes")]
+    TwapNotReady,
 
     #[error("pool must be a two-sided uluna / deepstate pair")]
     InvalidPool,

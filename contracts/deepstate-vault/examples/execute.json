@@ -10,6 +10,8 @@
 
 { "claim": {} }
 
+{ "settle_shortfall": {} }
+
 {
   "update_config": {
     "team_fee_bps": 800,

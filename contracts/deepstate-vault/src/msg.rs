@@ -25,7 +25,8 @@ pub struct InstantiateMsg {
     pub min_harvest: Uint128,
     /// Seconds. Must equal the chain unbonding period. Defaults to 21 days.
     pub unbonding_period: Option<u64>,
-    /// The only address that may call `harvest`.
+    /// The only address that may call `harvest` on a router route.
+    /// A direct pool is permissionless and prices off the 30-minute average.
     pub keeper: String,
 }
 
@@ -40,8 +41,9 @@ pub enum ExecuteMsg {
     ProcessQueue {},
     /// Send matured unbonded uluna to the caller. Does not sell it.
     WithdrawUnbonded {},
-    /// Keeper only. Claim staking rewards, take the fee, swap the rest.
-    /// `min_deepstate` is an absolute floor from off-chain, not the spot price.
+    /// Claim staking rewards, take the fee, and swap the rest.
+    /// A direct pool ignores `min_deepstate` and uses the 30-minute average minus 1%.
+    /// A router route is keeper-only and `min_deepstate` is the absolute floor.
     Harvest { min_deepstate: Uint128 },
     /// Transfer the caller's accrued DeepState.
     Claim {},
@@ -63,12 +65,10 @@ pub enum ExecuteMsg {
     UpdateAdmin {
         admin: String,
     },
-    /// Reduce a recorded unbonding after a slash so the shortfall cannot be
-    /// swapped and cannot freeze harvest. Admin cannot increase an amount.
-    AcknowledgeShortfall {
-        id: u64,
-        new_amount: Uint128,
-    },
+    /// Finalize a matured batch that the chain never paid, once a full extra
+    /// unbonding period has passed. Pays nothing by itself. Permissionless.
+    /// Cannot set an amount. A batch the chain did pay is settled on withdraw.
+    SettleShortfall {},
 }
 
 #[cw_serde]

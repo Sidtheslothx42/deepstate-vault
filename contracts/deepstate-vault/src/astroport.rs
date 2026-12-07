@@ -70,6 +70,8 @@ pub enum PairQueryMsg {
     Pair {},
     #[returns(SimulationResponse)]
     Simulation { offer_asset: Asset },
+    #[returns(CumulativePricesResponse)]
+    CumulativePrices {},
 }
 
 #[cw_serde]
@@ -80,6 +82,14 @@ pub struct PairInfoResponse {
 #[cw_serde]
 pub struct SimulationResponse {
     pub return_amount: Uint128,
+}
+
+#[cw_serde]
+pub struct CumulativePricesResponse {
+    pub assets: Vec<Asset>,
+    pub total_share: Uint128,
+    /// `(offer, ask, cumulative)` where cumulative is ask-per-offer, scaled by 10^6, summed over seconds.
+    pub cumulative_prices: Vec<(AssetInfo, AssetInfo, Uint128)>,
 }
 
 #[cw_serde]

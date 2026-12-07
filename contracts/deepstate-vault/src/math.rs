@@ -15,6 +15,12 @@ pub const DEFAULT_UNBONDING_PERIOD: u64 = 21 * 24 * 60 * 60;
 pub const MAX_CHAIN_UNBONDING_ENTRIES: u64 = 7;
 /// One undelegate batch per window. 21 days / 7 entries = 3 days, so a full queue cannot exceed the chain cap.
 pub const UNBONDING_BATCH_INTERVAL: u64 = 3 * 24 * 60 * 60;
+/// Direct-pool harvest uses an Astroport cumulative price at least this old.
+pub const TWAP_WINDOW: u64 = 30 * 60;
+/// Astroport `TWAP_PRECISION`. Cumulative price is scaled by 10^6.
+pub const TWAP_PRECISION: u128 = 1_000_000;
+/// Direct-pool buys may fill at most this far under the 30-minute average.
+pub const TWAP_DISCOUNT_BPS: u128 = 100;
 pub const LUNA_DENOM: &str = "uluna";
 
 /// Rewards auto-paid when a staking message spends `spent` liquid uluna.
@@ -65,6 +71,21 @@ pub fn luna_for_shares(
         return Err(StdError::msg("shares exceed supply"));
     }
     Ok(shares.checked_multiply_ratio(total_delegated, total_shares)?)
+}
+
+/// Share price after a slash of stake that is still delegated.
+/// Queued exits take the same percent as the LUNA that stays.
+/// The remainder of the division stays with the active side, matching `sync_slash`.
+pub fn fair_active(live: Uint128, active: Uint128, queued: Uint128) -> Uint128 {
+    let book = active.saturating_add(queued);
+    if book.is_zero() || live >= book {
+        return active;
+    }
+    if queued.is_zero() {
+        return live;
+    }
+    let new_queued = queued.multiply_ratio(live, book);
+    live.saturating_sub(new_queued)
 }
 
 pub fn credit_index(index: Uint256, total_shares: Uint128, amount: Uint128) -> StdResult<Uint256> {

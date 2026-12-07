@@ -983,46 +983,215 @@ fn withdrawals_batch_every_three_days_and_stop_at_seven() {
 }
 
 #[test]
-fn harvest_is_keeper_only_and_enforces_min_deepstate() {
-    let mut world = world(1, 1_000, false);
-    let alice = world.alice.clone();
-    let bob = world.bob.clone();
-    deposit(&mut world, &alice, 2_000_000);
-    advance(&mut world, YEAR);
+fn direct_harvest_is_permissionless_and_router_harvest_is_not() {
+    let mut direct = world(1, 1_000, false);
+    let alice = direct.alice.clone();
+    let bob = direct.bob.clone();
+    deposit(&mut direct, &alice, 2_000_000);
 
-    let denied = world
+    let too_soon = direct
+        .app
+        .execute_contract(
+            bob.clone(),
+            direct.vault.clone(),
+            &ExecuteMsg::Harvest { min_deepstate: u(1) },
+            &[],
+        )
+        .unwrap_err();
+    assert!(too_soon.to_string().contains("30 minutes"));
+
+    advance(&mut direct, YEAR);
+    let harvested = direct
         .app
         .execute_contract(
             bob,
-            world.vault.clone(),
+            direct.vault.clone(),
+            &ExecuteMsg::Harvest { min_deepstate: u(1) },
+            &[],
+        )
+        .unwrap();
+    assert!(attr(&harvested, "deepstate_out").parse::<u128>().unwrap() > 0);
+
+    let mut routed = world(1, 1_000, true);
+    let keeper = routed.alice.clone();
+    let other = routed.bob.clone();
+    deposit(&mut routed, &keeper, 2_000_000);
+    advance(&mut routed, YEAR);
+    let denied = routed
+        .app
+        .execute_contract(
+            other,
+            routed.vault.clone(),
             &ExecuteMsg::Harvest { min_deepstate: u(1) },
             &[],
         )
         .unwrap_err();
     assert!(denied.to_string().contains("keeper"));
-
-    let zero = world
+    let zero = routed
         .app
         .execute_contract(
-            alice.clone(),
-            world.vault.clone(),
+            keeper.clone(),
+            routed.vault.clone(),
             &ExecuteMsg::Harvest { min_deepstate: u(0) },
             &[],
         )
         .unwrap_err();
     assert!(zero.to_string().contains("greater than zero"));
-
-    let slipped = world
+    let slipped = routed
         .app
         .execute_contract(
-            alice,
-            world.vault.clone(),
-            &ExecuteMsg::Harvest { min_deepstate: u(u128::MAX / 4) },
+            keeper,
+            routed.vault.clone(),
+            &ExecuteMsg::Harvest {
+                min_deepstate: u(u128::MAX / 4),
+            },
             &[],
         )
         .unwrap_err();
     assert!(slipped.to_string().contains("min_deepstate"));
-    assert_eq!(deepstate(&world, &world.vault), u(0));
+}
+
+#[test]
+fn queued_slash_is_shared_with_people_who_stay() {
+    let mut world = world(1, 0, false);
+    let alice = world.alice.clone();
+    let bob = world.bob.clone();
+    deposit(&mut world, &alice, 10_000_000);
+    deposit(&mut world, &bob, 10_000_000);
+    world
+        .app
+        .execute_contract(
+            bob.clone(),
+            world.vault.clone(),
+            &ExecuteMsg::Withdraw {
+                shares: u(10_000_000),
+            },
+            &[],
+        )
+        .unwrap();
+    world
+        .app
+        .sudo(cw_multi_test::SudoMsg::Staking(
+            cw_multi_test::StakingSudo::Slash {
+                validator: VALIDATOR.to_string(),
+                percentage: Decimal256::percent(10),
+            },
+        ))
+        .unwrap();
+    assert_eq!(user_of(&world, &alice).deposited_luna, u(9_000_000));
+    assert_eq!(user_of(&world, &bob).queued[0].amount, u(10_000_000));
+
+    process(&mut world, &alice);
+    assert_eq!(user_of(&world, &bob).unbondings[0].amount, u(9_000_000));
+    assert_eq!(user_of(&world, &alice).deposited_luna, u(9_000_000));
+    assert_eq!(state_of(&world).total_delegated, u(9_000_000));
+}
+
+#[test]
+fn unbonding_slash_is_split_across_the_batch() {
+    let mut world = world(1, 0, false);
+    let alice = world.alice.clone();
+    let bob = world.bob.clone();
+    deposit(&mut world, &alice, 10_000_000);
+    deposit(&mut world, &bob, 10_000_000);
+    world
+        .app
+        .execute_contract(
+            alice.clone(),
+            world.vault.clone(),
+            &ExecuteMsg::Withdraw {
+                shares: u(10_000_000),
+            },
+            &[],
+        )
+        .unwrap();
+    world
+        .app
+        .execute_contract(
+            bob.clone(),
+            world.vault.clone(),
+            &ExecuteMsg::Withdraw {
+                shares: u(10_000_000),
+            },
+            &[],
+        )
+        .unwrap();
+    process(&mut world, &alice);
+    world
+        .app
+        .sudo(cw_multi_test::SudoMsg::Staking(
+            cw_multi_test::StakingSudo::Slash {
+                validator: VALIDATOR.to_string(),
+                percentage: Decimal256::percent(50),
+            },
+        ))
+        .unwrap();
+    advance(&mut world, UNBONDING);
+
+    let alice_before = balance(&world, &alice);
+    world
+        .app
+        .execute_contract(
+            alice.clone(),
+            world.vault.clone(),
+            &ExecuteMsg::WithdrawUnbonded {},
+            &[],
+        )
+        .unwrap();
+    let bob_before = balance(&world, &bob);
+    world
+        .app
+        .execute_contract(
+            bob.clone(),
+            world.vault.clone(),
+            &ExecuteMsg::WithdrawUnbonded {},
+            &[],
+        )
+        .unwrap();
+    assert_eq!(balance(&world, &alice) - alice_before, u(5_000_000));
+    assert_eq!(balance(&world, &bob) - bob_before, u(5_000_000));
+}
+
+#[test]
+fn inactive_validator_rejects_a_deposit() {
+    let mut world = world(1, 0, false);
+    let code_id = world.app.store_code(Box::new(
+        ContractWrapper::new(execute, instantiate, query).with_reply(reply),
+    ));
+    let vault = world
+        .app
+        .instantiate_contract(
+            code_id,
+            world.admin.clone(),
+            &InstantiateMsg {
+                admin: world.admin.to_string(),
+                treasury: world.treasury.to_string(),
+                validator: "terravaloper1notintheactivesetxxxxxxxxxx".into(),
+                deepstate_token: world.token.to_string(),
+                astroport_pool: world.pair.to_string(),
+                astroport_router: None,
+                swap_operations: None,
+                team_fee_bps: 0,
+                max_spread: Decimal::percent(1),
+                min_harvest: u(1),
+                unbonding_period: Some(UNBONDING),
+                keeper: world.alice.to_string(),
+            },
+            &[],
+            "inactive-vault",
+            None,
+        )
+        .unwrap();
+    let err = world
+        .app
+        .execute_contract(
+            world.alice.clone(),
+            vault,
+            &ExecuteMsg::Deposit {},
+            &coins(1_000_000, LUNA_DENOM),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("active set"));
 }
 
 #[cosmwasm_schema::cw_serde]
@@ -1120,16 +1289,18 @@ struct PairInit {
 const PAIR_TOKEN: Item<Addr> = Item::new("pair_token");
 const PAIR_NUM: Item<Uint128> = Item::new("pair_num");
 const PAIR_DEN: Item<Uint128> = Item::new("pair_den");
+const PAIR_BORN: Item<u64> = Item::new("pair_born");
 
 fn pair_instantiate(
     deps: DepsMut,
-    _env: Env,
+    env: Env,
     _info: MessageInfo,
     msg: PairInit,
 ) -> StdResult<Response> {
     PAIR_TOKEN.save(deps.storage, &deps.api.addr_validate(&msg.deepstate_token)?)?;
     PAIR_NUM.save(deps.storage, &msg.rate_num)?;
     PAIR_DEN.save(deps.storage, &msg.rate_den)?;
+    PAIR_BORN.save(deps.storage, &env.block.time.seconds())?;
     Ok(Response::new())
 }
 
@@ -1170,7 +1341,7 @@ fn pair_execute(
     }
 }
 
-fn pair_query(deps: Deps, _env: Env, msg: astroport::PairQueryMsg) -> StdResult<Binary> {
+fn pair_query(deps: Deps, env: Env, msg: astroport::PairQueryMsg) -> StdResult<Binary> {
     match msg {
         astroport::PairQueryMsg::Pair {} => {
             let token = PAIR_TOKEN.load(deps.storage)?;
@@ -1188,6 +1359,36 @@ fn pair_query(deps: Deps, _env: Env, msg: astroport::PairQueryMsg) -> StdResult<
         astroport::PairQueryMsg::Simulation { offer_asset } => {
             let return_amount = quote_out(deps, offer_asset.amount)?;
             to_json_binary(&astroport::SimulationResponse { return_amount })
+        }
+        astroport::PairQueryMsg::CumulativePrices {} => {
+            let token = PAIR_TOKEN.load(deps.storage)?;
+            let num = PAIR_NUM.load(deps.storage)?;
+            let den = PAIR_DEN.load(deps.storage)?;
+            let born = PAIR_BORN.load(deps.storage)?;
+            let elapsed = env.block.time.seconds().saturating_sub(born);
+            let cumulative = Uint128::new(elapsed as u128)
+                .checked_mul(Uint128::new(1_000_000))?
+                .checked_multiply_ratio(num, den)?;
+            let luna = AssetInfo::NativeToken {
+                denom: LUNA_DENOM.to_string(),
+            };
+            let deep = AssetInfo::Token {
+                contract_addr: token.to_string(),
+            };
+            to_json_binary(&astroport::CumulativePricesResponse {
+                assets: vec![
+                    astroport::Asset {
+                        info: luna.clone(),
+                        amount: u(1_000_000),
+                    },
+                    astroport::Asset {
+                        info: deep.clone(),
+                        amount: u(2_000_000),
+                    },
+                ],
+                total_share: u(1),
+                cumulative_prices: vec![(luna.clone(), deep.clone(), cumulative), (deep, luna, u(0))],
+            })
         }
     }
 }

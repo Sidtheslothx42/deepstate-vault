@@ -21,7 +21,8 @@ pub struct Config {
     pub deposits_paused: bool,
     pub withdrawals_paused: bool,
     pub harvest_paused: bool,
-    /// The only address allowed to swap staking rewards.
+    /// The only address allowed to swap staking rewards on a router route.
+    /// Direct-pool harvest does not check this.
     pub keeper: Addr,
 }
 
@@ -61,13 +62,30 @@ pub struct Unbonding {
 pub struct QueuedWithdrawal {
     pub id: u64,
     pub owner: Addr,
+    /// Principal still owed. A slash of delegated LUNA scales this. `yield_stop` does not scale.
     pub amount: Uint128,
+    /// Yielding weight to drop when this row undelegates. Set at withdraw, before any later slash.
+    pub yield_stop: Uint128,
 }
 
 #[cw_serde]
 pub struct UnbondingBatch {
     pub id: u64,
     pub completion_time: u64,
+    /// Sum of the unbonding rows created for this batch, after the delegated-slash scale.
+    pub released: Uint128,
+    /// Cash in the bank already assigned to this batch. Equals `released` once it is payable.
+    pub recognized: Uint128,
+    pub first_id: u64,
+    /// Exclusive end of the unbonding id range created for this batch.
+    pub next_id: u64,
+}
+
+/// Last direct-pool cumulative price. Harvest waits until this is 30 minutes old.
+#[cw_serde]
+pub struct TwapObservation {
+    pub cumulative: Uint128,
+    pub updated_at: u64,
 }
 
 /// Balance around a staking message. `spent` is liquid uluna that message removes
@@ -100,6 +118,8 @@ pub const USER_QUEUE: Map<&Addr, Vec<u64>> = Map::new("user_queue");
 pub const NEXT_QUEUE_ID: Item<u64> = Item::new("next_queue_id");
 pub const QUEUE_HEAD: Item<u64> = Item::new("queue_head");
 pub const QUEUED_LUNA: Item<Uint128> = Item::new("queued_luna");
+/// Book value of delegated LUNA that is not queued. Slashes scale this with the queue.
+pub const ACTIVE_STAKE: Item<Uint128> = Item::new("active_stake");
 pub const LAST_BATCH_TIME: Item<u64> = Item::new("last_batch_time");
 pub const BATCHES: Map<u64, UnbondingBatch> = Map::new("batches");
 pub const NEXT_BATCH_ID: Item<u64> = Item::new("next_batch_id");
@@ -121,3 +141,4 @@ pub const SNAPSHOT: Item<BalanceSnapshot> = Item::new("stake_snapshot");
 pub const HARVEST_GROSS: Item<Uint128> = Item::new("harvest_gross");
 pub const HARVEST_MIN: Item<Uint128> = Item::new("harvest_min");
 pub const HARVEST_LOCK: Item<bool> = Item::new("harvest_lock");
+pub const TWAP: Item<TwapObservation> = Item::new("twap");
