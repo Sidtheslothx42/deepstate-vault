@@ -159,7 +159,10 @@ pub struct UserResponse {
     pub yielding: Uint128,
     /// Staking yield assigned to this user that has not been bought yet.
     pub unconverted_uluna: Uint128,
-    /// Epochs not included in this response. Non-zero means the pending figures are a prefix.
+    /// Stored backlog: epochs not yet written into this checkpoint. Not the count omitted from this response.
+    /// This response already folds at most 32 of those epochs into `pending_deepstate` and `unconverted_uluna`.
+    /// Those two numbers are short only when `epochs_behind` is greater than 32.
+    /// A non-zero value at or below 32 still means the pending figures are complete.
     pub epochs_behind: u64,
     pub queued: Vec<QueuedResponse>,
     pub unbondings: Vec<UnbondingResponse>,
