@@ -68,6 +68,12 @@ pub enum ContractError {
     #[error("nothing to claim")]
     NothingToClaim,
 
+    #[error("sync required")]
+    SyncRequired,
+
+    #[error("queued yield exceeds yielding")]
+    QueuedYieldInvariant,
+
     #[error("harvest is restricted to the keeper")]
     NotKeeper,
 

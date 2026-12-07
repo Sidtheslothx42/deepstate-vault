@@ -45,8 +45,11 @@ pub enum ExecuteMsg {
     /// A direct pool ignores `min_deepstate` and uses the 30-minute average minus 1%.
     /// A router route is keeper-only and `min_deepstate` is the absolute floor.
     Harvest { min_deepstate: Uint128 },
-    /// Transfer the caller's accrued DeepState.
+    /// Transfer the caller's accrued DeepState. At most 32 epochs are folded per call.
     Claim {},
+    /// Fold at most 32 reward epochs into `user`, or into the caller when `user` is omitted.
+    /// Anyone may call it. It does not pay out and it does not change yielding.
+    Sync { user: Option<String> },
     UpdateConfig {
         treasury: Option<String>,
         team_fee_bps: Option<u16>,
@@ -156,6 +159,8 @@ pub struct UserResponse {
     pub yielding: Uint128,
     /// Staking yield assigned to this user that has not been bought yet.
     pub unconverted_uluna: Uint128,
+    /// Epochs not included in this response. Non-zero means the pending figures are a prefix.
+    pub epochs_behind: u64,
     pub queued: Vec<QueuedResponse>,
     pub unbondings: Vec<UnbondingResponse>,
 }

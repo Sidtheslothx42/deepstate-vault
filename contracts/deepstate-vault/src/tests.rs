@@ -876,6 +876,8 @@ fn rewards_follow_luna_only_while_it_is_staked() {
     assert_eq!(alice_pending + bob_pending, u(out));
     assert_eq!(alice_pending, bob_pending * u(3));
 
+    // The harvest appended an epoch. The first call only folds it.
+    process(&mut world, &alice);
     process(&mut world, &alice);
     assert_eq!(user_of(&world, &alice).yielding, u(0));
     assert_eq!(user_of(&world, &alice).pending_deepstate, alice_pending);
@@ -1192,6 +1194,229 @@ fn inactive_validator_rejects_a_deposit() {
         )
         .unwrap_err();
     assert!(err.to_string().contains("active set"));
+}
+
+fn withdraw(world: &mut World, user: &Addr, shares: u128) -> AppResponse {
+    world
+        .app
+        .execute_contract(
+            user.clone(),
+            world.vault.clone(),
+            &ExecuteMsg::Withdraw { shares: u(shares) },
+            &[],
+        )
+        .unwrap()
+}
+
+fn harvest_once(world: &mut World, caller: &Addr) {
+    advance(world, 3 * 24 * 60 * 60);
+    let res = world
+        .app
+        .execute_contract(
+            caller.clone(),
+            world.vault.clone(),
+            &ExecuteMsg::Harvest { min_deepstate: u(1) },
+            &[],
+        )
+        .unwrap();
+    assert_eq!(attr(&res, "stage"), "swap");
+}
+
+#[test]
+fn two_withdraws_keep_the_leftover_yield_weight() {
+    let mut world = world(1, 0, false);
+    let alice = world.alice.clone();
+    let bob = world.bob.clone();
+    deposit(&mut world, &alice, 100);
+    deposit(&mut world, &bob, 50);
+    let first = withdraw(&mut world, &alice, 40);
+    let second = withdraw(&mut world, &alice, 30);
+    assert_eq!(attr(&first, "yield_stop"), "40");
+    assert_eq!(attr(&second, "yield_stop"), "30");
+    assert_eq!(user_of(&world, &alice).yielding, u(100));
+    assert_eq!(state_of(&world).total_yielding, u(150));
+
+    process(&mut world, &alice);
+    assert_eq!(user_of(&world, &alice).yielding, u(30));
+    assert_eq!(user_of(&world, &bob).yielding, u(50));
+    assert_eq!(state_of(&world).total_yielding, u(80));
+}
+
+#[test]
+fn full_exit_as_two_withdraws_ends_at_zero() {
+    let mut world = world(1, 0, false);
+    let alice = world.alice.clone();
+    deposit(&mut world, &alice, 100);
+    let first = withdraw(&mut world, &alice, 60);
+    let second = withdraw(&mut world, &alice, 40);
+    assert_eq!(attr(&first, "yield_stop"), "60");
+    assert_eq!(attr(&second, "yield_stop"), "40");
+    process(&mut world, &alice);
+    assert_eq!(user_of(&world, &alice).yielding, u(0));
+    assert_eq!(state_of(&world).total_yielding, u(0));
+}
+
+#[test]
+fn withdraw_deposit_withdraw_reserves_each_weight_once() {
+    let mut world = world(1, 0, false);
+    let alice = world.alice.clone();
+    deposit(&mut world, &alice, 100);
+    let first = withdraw(&mut world, &alice, 40);
+    deposit(&mut world, &alice, 50);
+    let second = withdraw(&mut world, &alice, 30);
+    let stop: u128 = attr(&first, "yield_stop").parse::<u128>().unwrap()
+        + attr(&second, "yield_stop").parse::<u128>().unwrap();
+    assert_eq!(stop, 70);
+    process(&mut world, &alice);
+    assert_eq!(user_of(&world, &alice).shares, u(80));
+    assert_eq!(user_of(&world, &alice).yielding, u(80));
+}
+
+#[test]
+fn claim_cranks_epochs_and_matches_a_user_who_kept_up() {
+    let mut world = world(1, 0, false);
+    let alice = world.alice.clone();
+    let bob = world.bob.clone();
+    deposit(&mut world, &alice, 1_000_000);
+    deposit(&mut world, &bob, 1_000_000);
+
+    let mut alice_total = Uint128::zero();
+    for _ in 0..40 {
+        harvest_once(&mut world, &alice);
+        let paid = world
+            .app
+            .execute_contract(alice.clone(), world.vault.clone(), &ExecuteMsg::Claim {}, &[])
+            .unwrap();
+        alice_total += u(attr(&paid, "deepstate").parse().unwrap());
+    }
+
+    let first = world
+        .app
+        .execute_contract(bob.clone(), world.vault.clone(), &ExecuteMsg::Claim {}, &[])
+        .unwrap();
+    assert!(user_of(&world, &bob).epochs_behind > 0);
+    let mut bob_total = u(attr(&first, "deepstate").parse().unwrap());
+    for _ in 0..4 {
+        if user_of(&world, &bob).epochs_behind == 0
+            && user_of(&world, &bob).pending_deepstate.is_zero()
+        {
+            break;
+        }
+        let paid = world.app.execute_contract(
+            bob.clone(),
+            world.vault.clone(),
+            &ExecuteMsg::Claim {},
+            &[],
+        );
+        if paid.is_err() {
+            break;
+        }
+        bob_total += u(attr(&paid.unwrap(), "deepstate").parse().unwrap());
+    }
+    assert_eq!(user_of(&world, &bob).epochs_behind, 0);
+    assert_eq!(bob_total, alice_total);
+    assert_eq!(deepstate(&world, &bob), bob_total);
+}
+
+#[test]
+fn process_queue_folds_epochs_before_it_undelegates() {
+    let mut world = world(1, 0, false);
+    let alice = world.alice.clone();
+    deposit(&mut world, &alice, 1_000_000);
+    for _ in 0..40 {
+        harvest_once(&mut world, &alice);
+    }
+    withdraw(&mut world, &alice, 1_000_000);
+    let delegated = state_of(&world).total_delegated;
+
+    let first = process(&mut world, &alice);
+    assert_eq!(attr(&first, "epochs_applied"), "32");
+    assert_eq!(state_of(&world).total_delegated, delegated);
+    assert_eq!(state_of(&world).queued_luna, u(1_000_000));
+
+    let second = process(&mut world, &alice);
+    assert!(attr(&second, "epochs_remaining") == "0" || attr(&second, "epochs_applied") != "0");
+    assert_eq!(state_of(&world).total_delegated, delegated);
+
+    process(&mut world, &alice);
+    assert!(state_of(&world).total_delegated < delegated);
+    assert_eq!(state_of(&world).queued_luna, u(0));
+    assert_eq!(user_of(&world, &alice).yielding, u(0));
+}
+
+#[test]
+fn deposit_waits_for_sync_and_skips_epochs_from_before_it() {
+    let mut world = world(1, 0, false);
+    let alice = world.alice.clone();
+    let bob = world.bob.clone();
+    deposit(&mut world, &alice, 1_000_000);
+    deposit(&mut world, &bob, 1_000_000);
+    for _ in 0..40 {
+        harvest_once(&mut world, &alice);
+    }
+
+    let mut bob_total = Uint128::zero();
+    for _ in 0..4 {
+        let paid = world.app.execute_contract(
+            bob.clone(),
+            world.vault.clone(),
+            &ExecuteMsg::Claim {},
+            &[],
+        );
+        match paid {
+            Ok(res) => bob_total += u(attr(&res, "deepstate").parse().unwrap()),
+            Err(_) => break,
+        }
+    }
+    assert_eq!(user_of(&world, &bob).epochs_behind, 0);
+
+    let shares = user_of(&world, &alice).shares;
+    let err = world
+        .app
+        .execute_contract(
+            alice.clone(),
+            world.vault.clone(),
+            &ExecuteMsg::Deposit {},
+            &coins(1_000_000, LUNA_DENOM),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("sync required"));
+    assert_eq!(user_of(&world, &alice).shares, shares);
+
+    world
+        .app
+        .execute_contract(
+            alice.clone(),
+            world.vault.clone(),
+            &ExecuteMsg::Sync { user: None },
+            &[],
+        )
+        .unwrap();
+    assert!(user_of(&world, &alice).epochs_behind <= 32);
+
+    deposit(&mut world, &alice, 1_000_000);
+    assert!(user_of(&world, &alice).shares > shares);
+    assert_eq!(user_of(&world, &alice).pending_deepstate, bob_total);
+
+    let carol = world.app.api().addr_make("carol");
+    world
+        .app
+        .sudo(SudoMsg::Bank(BankSudo::Mint {
+            to_address: carol.to_string(),
+            amount: coins(1_000_000, LUNA_DENOM),
+        }))
+        .unwrap();
+    world
+        .app
+        .execute_contract(
+            carol.clone(),
+            world.vault.clone(),
+            &ExecuteMsg::Sync { user: None },
+            &[],
+        )
+        .unwrap();
+    deposit(&mut world, &carol, 1_000_000);
+    assert_eq!(user_of(&world, &carol).pending_deepstate, u(0));
 }
 
 #[cosmwasm_schema::cw_serde]

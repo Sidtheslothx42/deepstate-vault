@@ -39,6 +39,8 @@ pub struct UserStake {
     pub shares: Uint128,
     /// uluna of this user that is still delegated. Reward weight, not the principal claim.
     pub yielding: Uint128,
+    /// Weight reserved by queue rows that have not undelegated yet. Not removed from `yielding`.
+    pub queued_yield: Uint128,
     /// Checkpoint in the yield index.
     pub index: Uint256,
     /// Yield already assigned, not yet bought into DeepState.
