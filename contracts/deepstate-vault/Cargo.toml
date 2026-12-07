@@ -1,6 +1,6 @@
 [package]
 name = "deepstate-vault"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Stake uluna to the DeepState house validator and pay depositors in DeepState"
 license = "Apache-2.0"

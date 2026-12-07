@@ -47,6 +47,8 @@ const CLAIM_REPLY_ID: u64 = 1;
 const SWAP_REPLY_ID: u64 = 2;
 const DEPOSIT_REPLY_ID: u64 = 3;
 const UNDELEGATE_REPLY_ID: u64 = 4;
+/// Epochs folded in one message. `withdraw` does not walk epochs.
+const MAX_EPOCH_STEPS: usize = 32;
 
 #[cfg_attr(not(feature = "library"), cosmwasm_std::entry_point)]
 pub fn instantiate(
@@ -125,6 +127,7 @@ pub fn execute(
         ExecuteMsg::WithdrawUnbonded {} => execute_withdraw_unbonded(deps, env, info),
         ExecuteMsg::Harvest { min_deepstate } => execute_harvest(deps, env, info, min_deepstate),
         ExecuteMsg::Claim {} => execute_claim(deps, env, info),
+        ExecuteMsg::Sync { user } => execute_sync(deps, info, user),
         ExecuteMsg::UpdateConfig {
             treasury,
             team_fee_bps,
@@ -210,7 +213,11 @@ fn execute_deposit(
     ensure_active_validator(deps.as_ref(), &config.validator)?;
     let amount = must_pay_uluna(&info)?;
     settle_due(deps.branch(), &env)?;
-    sync_slash(deps.branch(), &env)?;
+    let mut budget = MAX_EPOCH_STEPS;
+    let mut applied = 0usize;
+    if !sync_slash(deps.branch(), &env, &mut budget, &mut applied, false)? {
+        return Err(ContractError::SyncRequired);
+    }
 
     let mut state = STATE.load(deps.storage)?;
     // Queued stake is still delegated. Price new shares on what is left.
@@ -234,6 +241,13 @@ fn execute_deposit(
     })?;
 
     let mut user = load_user(deps.storage, &info.sender)?;
+    let behind = epochs_behind(deps.storage, user.epoch)?;
+    if behind > MAX_EPOCH_STEPS as u64 {
+        return Err(ContractError::SyncRequired);
+    }
+    if behind > 0 {
+        fold_user(deps.storage, &mut user, behind as usize)?;
+    }
     user.shares = user.shares.checked_add(minted)?;
     USERS.save(deps.storage, &info.sender, &user)?;
 
@@ -273,7 +287,11 @@ fn execute_withdraw(
         return Err(ContractError::ZeroAmount);
     }
     settle_due(deps.branch(), &env)?;
-    sync_slash(deps.branch(), &env)?;
+    let mut budget = MAX_EPOCH_STEPS;
+    let mut applied = 0usize;
+    if !sync_slash(deps.branch(), &env, &mut budget, &mut applied, false)? {
+        return Err(ContractError::SyncRequired);
+    }
 
     let mut state = STATE.load(deps.storage)?;
     let mut user = load_user(deps.storage, &info.sender)?;
@@ -287,7 +305,16 @@ fn execute_withdraw(
     if luna.is_zero() {
         return Err(ContractError::ZeroAmount);
     }
-    let yield_stop = user.yielding.checked_multiply_ratio(shares, user.shares)?;
+    let free = user
+        .yielding
+        .checked_sub(user.queued_yield)
+        .map_err(|_| ContractError::QueuedYieldInvariant)?;
+    let yield_stop = if free.is_zero() {
+        Uint128::zero()
+    } else {
+        free.checked_multiply_ratio(shares, user.shares)?
+    };
+    user.queued_yield = user.queued_yield.checked_add(yield_stop)?;
 
     user.shares = user.shares.checked_sub(shares)?;
     state.total_shares = state.total_shares.checked_sub(shares)?;
@@ -327,6 +354,7 @@ fn execute_withdraw(
             .add_attribute("user", info.sender)
             .add_attribute("shares", shares)
             .add_attribute("uluna", luna)
+            .add_attribute("yield_stop", yield_stop)
             .add_attribute("queued_id", id.to_string())
             .add_attribute("status", "queued"),
     ))
@@ -341,7 +369,18 @@ fn execute_process_queue(
     let config = CONFIG.load(deps.storage)?;
     let now = env.block.time.seconds();
     settle_due(deps.branch(), &env)?;
-    sync_slash(deps.branch(), &env)?;
+    let mut budget = MAX_EPOCH_STEPS;
+    let mut applied = 0usize;
+    if !sync_slash(deps.branch(), &env, &mut budget, &mut applied, true)? {
+        let remaining = queued_epochs_remaining(deps.storage)?;
+        return Ok(sync_response(applied, remaining));
+    }
+    let owners = queued_owners(deps.storage)?;
+    if any_epochs_behind(deps.storage, &owners)? {
+        applied += fold_owners(deps.storage, &owners, &mut budget)?;
+        let remaining = queued_epochs_remaining(deps.storage)?;
+        return Ok(sync_response(applied, remaining));
+    }
     let open = sweep_batches(deps.storage, now)?;
     let last = LAST_BATCH_TIME.load(deps.storage)?;
     if last != 0 && now < last.saturating_add(UNBONDING_BATCH_INTERVAL) {
@@ -726,18 +765,26 @@ fn execute_claim(
     let config = CONFIG.load(deps.storage)?;
     let mut state = STATE.load(deps.storage)?;
     let mut user = load_user(deps.storage, &info.sender)?;
-    let epochs = load_epochs(deps.storage, user.epoch)?;
-    let (pos, _) = project_yield(pos_of(&user), state.reward_index, &epochs)?;
-    if pos.pending_deep.is_zero() {
+    let fold = fold_user(deps.storage, &mut user, MAX_EPOCH_STEPS)?;
+    if user.pending.is_zero() {
+        if fold.remaining > 0 {
+            USERS.save(deps.storage, &info.sender, &user)?;
+            return Ok(Response::new().add_event(
+                Event::new("partial_sync")
+                    .add_attribute("user", info.sender)
+                    .add_attribute("epochs_applied", fold.applied.to_string())
+                    .add_attribute("epochs_remaining", fold.remaining.to_string()),
+            ));
+        }
         return Err(ContractError::NothingToClaim);
     }
-    let pending = pos.pending_deep;
-    write_pos(&mut user, YieldPos { pending_deep: Uint128::zero(), ..pos });
+    let pending = user.pending;
+    user.pending = Uint128::zero();
     state.total_deepstate_claimed = state.total_deepstate_claimed.checked_add(pending)?;
     USERS.save(deps.storage, &info.sender, &user)?;
     STATE.save(deps.storage, &state)?;
 
-    Ok(Response::new()
+    let mut response = Response::new()
         .add_message(transfer_deepstate(
             &config.deepstate_token,
             &info.sender,
@@ -745,9 +792,34 @@ fn execute_claim(
         )?)
         .add_event(
             Event::new("claim")
-                .add_attribute("user", info.sender)
+                .add_attribute("user", info.sender.clone())
                 .add_attribute("deepstate", pending),
-        ))
+        );
+    if fold.remaining > 0 {
+        response = response.add_event(
+            Event::new("partial_sync")
+                .add_attribute("user", info.sender)
+                .add_attribute("epochs_applied", fold.applied.to_string())
+                .add_attribute("epochs_remaining", fold.remaining.to_string()),
+        );
+    }
+    Ok(response)
+}
+
+fn execute_sync(
+    deps: DepsMut,
+    info: MessageInfo,
+    user: Option<String>,
+) -> Result<Response, ContractError> {
+    no_funds(&info)?;
+    let addr = match user {
+        Some(raw) => deps.api.addr_validate(&raw)?,
+        None => info.sender,
+    };
+    let mut stake = load_user(deps.storage, &addr)?;
+    let fold = fold_user(deps.storage, &mut stake, MAX_EPOCH_STEPS)?;
+    USERS.save(deps.storage, &addr, &stake)?;
+    Ok(sync_response(fold.applied, fold.remaining).add_attribute("user", addr))
 }
 
 fn execute_update_admin(
@@ -902,8 +974,16 @@ fn query_user(deps: Deps, env: Env, address: String) -> StdResult<UserResponse> 
     let state = STATE.load(deps.storage)?;
     let addr = deps.api.addr_validate(&address)?;
     let user = load_user(deps.storage, &addr)?;
-    let epochs = load_epochs(deps.storage, user.epoch)?;
-    let (pos, tail) = project_yield(pos_of(&user), state.reward_index, &epochs)?;
+    let behind = epochs_behind(deps.storage, user.epoch)?;
+    let take = MAX_EPOCH_STEPS.min(behind as usize);
+    let epochs = load_epoch_slice(deps.storage, user.epoch, take)?;
+    let preview_all = take as u64 == behind;
+    let (pos, tail) = if preview_all {
+        project_yield(pos_of(&user), state.reward_index, &epochs)?
+    } else {
+        let (pos, _) = project_yield(pos_of(&user), user.index, &epochs)?;
+        (pos, Uint128::zero())
+    };
     let unconverted = pos.pending_uluna.checked_add(tail)?;
     let backing = share_backing(deps, &env.contract.address, &config.validator)?;
     let deposited = if user.shares.is_zero() || state.total_shares.is_zero() {
@@ -918,6 +998,7 @@ fn query_user(deps: Deps, env: Env, address: String) -> StdResult<UserResponse> 
         pending_deepstate: pos.pending_deep,
         yielding: pos.yielding,
         unconverted_uluna: unconverted,
+        epochs_behind: behind,
         queued: user_queued(deps.storage, &addr)?,
         unbondings: user_unbondings(deps.storage, &addr, now)?,
     })
@@ -1204,20 +1285,38 @@ fn batch_payable(batch: &UnbondingBatch) -> bool {
     !batch.released.is_zero() && batch.recognized >= batch.released
 }
 
-fn sync_slash(deps: DepsMut, env: &Env) -> Result<(), ContractError> {
+fn sync_slash(
+    deps: DepsMut,
+    env: &Env,
+    budget: &mut usize,
+    applied: &mut usize,
+    crank: bool,
+) -> Result<bool, ContractError> {
     let config = CONFIG.load(deps.storage)?;
     let live = delegated_amount(deps.as_ref(), &env.contract.address, &config.validator)?;
     let active = ACTIVE_STAKE.load(deps.storage)?;
     let queued = QUEUED_LUNA.load(deps.storage)?;
     let book = active.checked_add(queued)?;
     if book.is_zero() || live >= book {
-        return Ok(());
+        return Ok(true);
     }
     if live.is_zero() {
+        let owners = queued_owners(deps.storage)?;
+        if owners.is_empty() {
+            ACTIVE_STAKE.save(deps.storage, &Uint128::zero())?;
+            QUEUED_LUNA.save(deps.storage, &Uint128::zero())?;
+            return Ok(true);
+        }
+        if any_epochs_behind(deps.storage, &owners)? {
+            if crank {
+                *applied += fold_owners(deps.storage, &owners, budget)?;
+            }
+            return Ok(false);
+        }
         wipe_queue(deps.storage)?;
         ACTIVE_STAKE.save(deps.storage, &Uint128::zero())?;
         QUEUED_LUNA.save(deps.storage, &Uint128::zero())?;
-        return Ok(());
+        return Ok(true);
     }
     let new_queued = if queued.is_zero() {
         Uint128::zero()
@@ -1230,7 +1329,7 @@ fn sync_slash(deps: DepsMut, env: &Env) -> Result<(), ContractError> {
     }
     ACTIVE_STAKE.save(deps.storage, &new_active)?;
     QUEUED_LUNA.save(deps.storage, &new_queued)?;
-    Ok(())
+    Ok(true)
 }
 
 fn scale_stored_queue(storage: &mut dyn Storage, actual: Uint128, queued: Uint128) -> StdResult<()> {
@@ -1276,12 +1375,12 @@ fn stop_yield(
         return Ok(());
     }
     let mut stake = load_user(storage, owner)?;
-    let epochs = load_epochs(storage, stake.epoch)?;
     let global = STATE.load(storage)?.reward_index;
-    let mut pos = freeze_yield(pos_of(&stake), global, &epochs)?;
+    let mut pos = freeze_yield(pos_of(&stake), global, &[])?;
     let stop = min_u128(amount, pos.yielding);
     pos.yielding = pos.yielding.checked_sub(stop)?;
     write_pos(&mut stake, pos);
+    stake.queued_yield = stake.queued_yield.saturating_sub(amount);
     USERS.save(storage, owner, &stake)?;
     let total = TOTAL_YIELDING.load(storage)?;
     TOTAL_YIELDING.save(storage, &total.checked_sub(min_u128(stop, total))?)?;
@@ -1411,9 +1510,8 @@ fn reweight_after_staking(deps: DepsMut) -> Result<(), ContractError> {
     let snap = SNAPSHOT.load(deps.storage)?;
     if let Some(user) = snap.deposit_user {
         let mut stake = load_user(deps.storage, &user)?;
-        let epochs = load_epochs(deps.storage, stake.epoch)?;
         let global = STATE.load(deps.storage)?.reward_index;
-        let mut pos = freeze_yield(pos_of(&stake), global, &epochs)?;
+        let mut pos = freeze_yield(pos_of(&stake), global, &[])?;
         pos.yielding = pos.yielding.checked_add(snap.deposit_amount)?;
         write_pos(&mut stake, pos);
         USERS.save(deps.storage, &user, &stake)?;
@@ -1428,12 +1526,12 @@ fn reweight_after_staking(deps: DepsMut) -> Result<(), ContractError> {
             let close = CLOSING.load(deps.storage, id)?;
             CLOSING.remove(deps.storage, id);
             let mut stake = load_user(deps.storage, &close.owner)?;
-            let epochs = load_epochs(deps.storage, stake.epoch)?;
             let global = STATE.load(deps.storage)?.reward_index;
-            let mut pos = freeze_yield(pos_of(&stake), global, &epochs)?;
+            let mut pos = freeze_yield(pos_of(&stake), global, &[])?;
             let stop = min_u128(close.amount, pos.yielding);
             pos.yielding = pos.yielding.checked_sub(stop)?;
             write_pos(&mut stake, pos);
+            stake.queued_yield = stake.queued_yield.saturating_sub(close.amount);
             USERS.save(deps.storage, &close.owner, &stake)?;
             let total = TOTAL_YIELDING.load(deps.storage)?;
             TOTAL_YIELDING.save(deps.storage, &total.checked_sub(min_u128(stop, total))?)?;
@@ -1460,13 +1558,139 @@ fn pay_unowed(
         .add_event(Event::new("unowed_rewards").add_attribute("uluna", unowed)))
 }
 
-fn load_epochs(storage: &dyn Storage, from: u64) -> StdResult<Vec<RewardEpoch>> {
+fn load_epoch_slice(storage: &dyn Storage, from: u64, steps: usize) -> StdResult<Vec<RewardEpoch>> {
     let end = NEXT_EPOCH.load(storage)?;
     let mut epochs = Vec::new();
-    for id in from..end {
+    let mut id = from;
+    while epochs.len() < steps && id < end {
         epochs.push(EPOCHS.load(storage, id)?);
+        id += 1;
     }
     Ok(epochs)
+}
+
+struct FoldProgress {
+    applied: usize,
+    remaining: u64,
+}
+
+fn epochs_behind(storage: &dyn Storage, epoch: u64) -> StdResult<u64> {
+    let end = NEXT_EPOCH.load(storage)?;
+    Ok(end.saturating_sub(epoch))
+}
+
+/// Fold at most `steps` epochs. A partial fold does not pull the open tail across epochs
+/// still waiting. The call that consumes the last epoch uses `freeze_yield`, including that tail.
+fn fold_user(storage: &dyn Storage, user: &mut UserStake, steps: usize) -> StdResult<FoldProgress> {
+    let end = NEXT_EPOCH.load(storage)?;
+    let behind = end.saturating_sub(user.epoch);
+    let global = STATE.load(storage)?.reward_index;
+    if behind == 0 {
+        let pos = freeze_yield(pos_of(user), global, &[])?;
+        write_pos(user, pos);
+        return Ok(FoldProgress {
+            applied: 0,
+            remaining: 0,
+        });
+    }
+    if steps == 0 {
+        return Ok(FoldProgress {
+            applied: 0,
+            remaining: behind,
+        });
+    }
+    let take = steps.min(behind as usize);
+    let epochs = load_epoch_slice(storage, user.epoch, take)?;
+    let caught_up = user.epoch + take as u64 >= end;
+    if caught_up {
+        let pos = freeze_yield(pos_of(user), global, &epochs)?;
+        write_pos(user, pos);
+    } else {
+        let start = user.index;
+        let (pos, _) = project_yield(pos_of(user), start, &epochs)?;
+        write_pos(user, pos);
+    }
+    Ok(FoldProgress {
+        applied: take,
+        remaining: end.saturating_sub(user.epoch),
+    })
+}
+
+fn queued_owners(storage: &dyn Storage) -> StdResult<Vec<cosmwasm_std::Addr>> {
+    let mut cursor = QUEUE_HEAD.load(storage)?;
+    let end = NEXT_QUEUE_ID.load(storage)?;
+    let mut owners = Vec::new();
+    while cursor < end {
+        if let Some(entry) = QUEUE.may_load(storage, cursor)? {
+            if !owners.iter().any(|owner| owner == &entry.owner) {
+                owners.push(entry.owner);
+            }
+        }
+        cursor += 1;
+    }
+    Ok(owners)
+}
+
+fn any_epochs_behind(storage: &dyn Storage, owners: &[cosmwasm_std::Addr]) -> StdResult<bool> {
+    for owner in owners {
+        let user = load_user(storage, owner)?;
+        if epochs_behind(storage, user.epoch)? > 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn queued_epochs_remaining(storage: &dyn Storage) -> StdResult<u64> {
+    let owners = queued_owners(storage)?;
+    let mut remaining = 0u64;
+    for owner in owners {
+        let user = load_user(storage, &owner)?;
+        remaining = remaining.saturating_add(epochs_behind(storage, user.epoch)?);
+    }
+    Ok(remaining)
+}
+
+fn fold_owners(
+    storage: &mut dyn Storage,
+    owners: &[cosmwasm_std::Addr],
+    budget: &mut usize,
+) -> StdResult<usize> {
+    let mut applied = 0usize;
+    for owner in owners {
+        if *budget == 0 {
+            break;
+        }
+        let mut user = load_user(storage, owner)?;
+        if epochs_behind(storage, user.epoch)? == 0 {
+            continue;
+        }
+        let fold = fold_user(storage, &mut user, *budget)?;
+        USERS.save(storage, owner, &user)?;
+        applied += fold.applied;
+        *budget -= fold.applied;
+    }
+    Ok(applied)
+}
+
+fn sync_response(applied: usize, remaining: u64) -> Response {
+    Response::new().add_event(
+        Event::new("sync")
+            .add_attribute("epochs_applied", applied.to_string())
+            .add_attribute("epochs_remaining", remaining.to_string()),
+    )
+}
+
+fn load_user(storage: &dyn Storage, owner: &cosmwasm_std::Addr) -> StdResult<UserStake> {
+    Ok(USERS.may_load(storage, owner)?.unwrap_or(UserStake {
+        shares: Uint128::zero(),
+        yielding: Uint128::zero(),
+        queued_yield: Uint128::zero(),
+        index: Uint256::zero(),
+        pending_uluna: Uint128::zero(),
+        epoch: 0,
+        pending: Uint128::zero(),
+    }))
 }
 
 fn pos_of(user: &UserStake) -> YieldPos {
@@ -1586,17 +1810,6 @@ fn user_unbondings(
         });
     }
     Ok(rows)
-}
-
-fn load_user(storage: &dyn Storage, owner: &cosmwasm_std::Addr) -> StdResult<UserStake> {
-    Ok(USERS.may_load(storage, owner)?.unwrap_or(UserStake {
-        shares: Uint128::zero(),
-        yielding: Uint128::zero(),
-        index: Uint256::zero(),
-        pending_uluna: Uint128::zero(),
-        epoch: 0,
-        pending: Uint128::zero(),
-    }))
 }
 
 fn to_u128(amount: Uint256) -> StdResult<Uint128> {

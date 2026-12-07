@@ -69,14 +69,14 @@ Nothing is staked until the first `deposit` with `uluna` attached. That deposit 
 ## Reward flow
 
 1. A depositor sends `uluna`. The contract mints shares and delegates that coin to the house validator in the same transaction. Delegating auto-pays pending staking rewards on phoenix-1. Those rewards were earned before this deposit, so they are indexed to stake that was already yielding. The new uluna starts yielding only after that. The deposit itself is not a reward.
-2. `withdraw` burns shares and queues the uluna. It does not undelegate, so it does not open a chain unbonding and it does not move coins into the bank.
-3. Anyone may call `process_queue`. The first call can run immediately. After that, at most once every 3 days, and only while this contract has fewer than 7 open unbondings to the house validator. One call undelegates the whole queue as a single chain entry. That is the batch. The undelegate auto-claims rewards first, and that delta is indexed while the queued uluna is still yielding. Then that uluna stops earning. The 21-day unbonding does not yield, on the chain or in the contract.
+2. `withdraw` burns shares and queues the uluna. It does not undelegate, and it does not walk reward epochs. Yield weight stays until the batch undelegates. Each withdraw reserves `free * shares / shares_held`, where `free` is yielding not already reserved by an earlier queue row. A second withdraw in the same window cannot reserve the same weight twice.
+3. Anyone may call `process_queue`. If a queued address is behind on reward epochs, that call folds at most 32 epochs and does not undelegate, does not start the 3-day clock, and does not open a chain unbonding. A later call, once every queued address is caught up, undelegates. The first of those can run immediately. After that, at most once every 3 days, and only while this contract has fewer than 7 open unbondings to the house validator. One call undelegates the whole queue as a single chain entry. The undelegate auto-claims rewards first, and that delta is indexed while the queued uluna is still yielding. Then that uluna stops earning. The 21-day unbonding does not yield, on the chain or in the contract.
 4. A direct-pool `harvest` is permissionless, once the 30-minute price is old enough. A router `harvest` is keeper-only and needs `min_deepstate` greater than zero.
 5. If the validator still owes rewards, harvest claims `WithdrawDelegatorReward` and adds that balance delta to the float. Pending rewards of zero skip the claim and use whatever is already in the float.
 6. While the spendable float is below `min_harvest`, it stays in the contract. It is not delegated and it is not swapped.
 7. `fee = gross * team_fee_bps / 10_000` (floor). `gross` is the float the contract is allowed to spend. In-flight unbonding is not in the bank, so it does not block the buy. Coins that have come back, or that might be an early return, are held out of `gross`. The fee is sent to the treasury in `uluna`.
 8. `swap = gross - fee` is sold through the configured Astroport pool, or through the Astroport router when a route is set. A direct pool cannot fill more than 1% under the 30-minute average. A router cannot fill below `min_deepstate`.
-9. DeepState from the swap is split by the uluna yield each address earned while their LUNA was delegated, not by who holds shares at swap time. `claim` pays that balance. Unclaimed tokens stay in the contract. `withdraw` does not stop this. Shares burn at once, but yielding lasts until the batch undelegates.
+9. Each harvest still appends one reward epoch. Nothing deletes them. `claim` folds at most 32 epochs into the caller's stored position and transfers whatever DeepState that produced. If epochs remain, the claim still succeeds and emits `partial_sync`. `sync` does the same fold for any address, pays nothing, and does not change yielding. A deposit from an address more than 32 epochs behind reverts with `sync required` and does not delegate. Within 32, the deposit folds the rest first, so the new uluna does not earn epochs from before it landed. Unclaimed tokens stay in the contract. `withdraw` does not stop earning. Shares burn at once, but yielding lasts until the batch undelegates.
 
 Delegating and undelegating are what used to leak rewards. The balance around each staking message is `after + spent - before`. `spent` is the deposit on a delegate and 0 on an undelegate or an explicit claim. A donation sent straight to the contract, and the coins the chain releases when an unbonding finishes, are not inside that delta, so they do not enter the float. If that delta arrives while nobody's LUNA is still delegated, it is sent to the treasury instead of being shared later.
 
@@ -106,7 +106,7 @@ Alice does not get that 300 if she had already been undelegated before the yield
 
 phoenix-1 allows 7 pending unbonding entries per delegator per validator (`max_entries`). This contract is one delegator. Seven immediate undelegates in a 21-day window, including seven dust ones, would make every later withdrawal fail until an entry matured. The test staking mock does not enforce that cap. The contract does.
 
-`withdraw` burns shares and appends a queue row priced off `delegated - queued`. The luna stays staked. `process_queue` undelegates the sum as one `StakingMsg::Undelegate`. That is one chain entry for every queued user in the window.
+`withdraw` burns shares and appends a queue row. The luna stays staked, and its yield weight stays too. The row's `yield_stop` is only the weight that this withdraw newly reserves. `process_queue` undelegates the sum as one `StakingMsg::Undelegate` once every queued address has caught up on epochs, 32 per call. That is one chain entry for every queued user in the window. The 3-day spacing and the 7-entry cap are checked only on the call that undelegates.
 
 ```text
 batch interval     = 3 days (259_200 seconds)
@@ -183,6 +183,8 @@ with `uluna` attached.
 { "withdraw_unbonded": {} }
 { "harvest": { "min_deepstate": "1000000" } }
 { "claim": {} }
+{ "sync": {} }
+{ "sync": { "user": "terra1..." } }
 { "settle_shortfall": {} }
 ```
 
@@ -220,11 +222,11 @@ Router route (instead of a direct pool), set at instantiate or via `update_confi
 
 Queries: `config`, `state`, `user`, `pending_rewards`, `unbondings`.
 
-`state` includes `total_delegated`, `queued_luna`, `open_unbonding_batches`, `principal_liability`, `reward_float`, `harvestable_uluna`, and `total_yielding`. `user` includes `shares`, `deposited_luna`, `yielding`, `unconverted_uluna`, `pending_deepstate`, `queued`, and `unbondings`. `yielding` is LUNA of that address still delegated, including a queued exit. `unconverted_uluna` is yield assigned to them that has not been bought yet.
+`state` includes `total_delegated`, `queued_luna`, `open_unbonding_batches`, `principal_liability`, `reward_float`, `harvestable_uluna`, and `total_yielding`. `user` includes `shares`, `deposited_luna`, `yielding`, `unconverted_uluna`, `pending_deepstate`, `epochs_behind`, `queued`, and `unbondings`. `yielding` is LUNA of that address still delegated, including a queued exit. `epochs_behind` is reward epochs not yet written into that checkpoint. The pending fields add at most 32 of those in memory and are not the full balance when `epochs_behind` is above 32. `unconverted_uluna` is yield assigned to them that has not been bought yet. A harvest still appends one epoch. `sync` and `claim` fold 32 of them per call.
 
 ## Events
 
-`deposit`, `withdraw` (`status` = `queued`), `process_queue`, `staking_delta`, `withdraw_unbonded`, `harvest` (`stage` = `claim`, `skipped`, or `swap`), `swap`, `claim`, `unowed_rewards`, `settle_shortfall`.
+`deposit`, `withdraw` (`status` = `queued`), `process_queue`, `sync`, `partial_sync`, `staking_delta`, `withdraw_unbonded`, `harvest` (`stage` = `claim`, `skipped`, or `swap`), `swap`, `claim`, `unowed_rewards`, `settle_shortfall`.
 
 `harvest` with `stage = swap` carries `gross`, `fee`, and `swap_amount`. `swap` carries `deepstate_out`.
 
