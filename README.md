@@ -23,7 +23,7 @@ These three message fields are permanent. A mistake means a new code id and a ne
 |---|---|---|
 | `validator` | `terravaloper1re2zywqcy5j9a55mzln0c8wya35qluen2w5vnr` | Deposits delegate here forever. Instantiate does not ask the chain if this validator exists. A later `deposit` does: if `query_validator` returns nothing, the deposit reverts. Pause is still there if you want deposits off before that. The contract cannot be pointed at another validator. |
 | `deepstate_token` | The DeepState CW20 | Claims transfer that token. The wrong address pays the wrong token forever. |
-| `unbonding_period` | `1814400` (21 days, phoenix-1) | Longer than the chain, and depositors wait past the real release. Shorter, and they are told LUNA is ready before the chain has released it. Coins are not sold either way. A withdrawal only queues. Liability starts when `process_queue` undelegates the batch. |
+| `unbonding_period` | `1814400` (21 days, phoenix-1) | Longer than the chain, and depositors wait past the real release. Shorter, and they are told LUNA is ready before the chain has released it. Coins are not sold either way. `withdraw` does not walk epochs. It only queues. A second withdraw reserves `free * shares / shares_held`, where `free` is yielding not already reserved. Liability starts when `process_queue` undelegates the batch. |
 
 Instantiate sends no messages and takes no coins. Do not attach `uluna`.
 
@@ -47,7 +47,9 @@ The validator string check is the prefix `terravaloper1`, a length of 40 to 90, 
 
 A direct-pool `harvest` is permissionless. It ignores `min_deepstate`. The floor is the Astroport cumulative price of `uluna` into DeepState, and the observation has to be at least 30 minutes old. The swap may fill at most 1% under that average (`belief_price = uluna_in / floor`, `max_spread = 0`). The first harvest waits out that window from instantiate. A one-block pump does not move the average. A router route has no single average, so that path stays keeper-only and `min_deepstate` is required. `0` reverts. Set it too low and a bot can still move the hop. Set it too high and the buy reverts. The uluna stays in the contract either way.
 
-Rewards can be bought while a batch is unbonding. Coins already back in the bank, and coins that might be an early return, are reserved. They are not swapped. Anyone can call `process_queue`, at most once every 3 days, and it will not undelegate while 7 unbondings are already open.
+Rewards can be bought while a batch is unbonding. Coins already back in the bank, and coins that might be an early return, are reserved. They are not swapped. Anyone can call `process_queue`. If a queued address is behind on reward epochs, that call folds at most 32 and does not undelegate or start the 3-day clock. The call that finishes the fold also does not undelegate. A later call undelegates, once every queued address is caught up, at most once every 3 days, and it will not undelegate while 7 unbondings are already open.
+
+`claim` and `sync` fold at most 32 epochs. `sync` pays nothing and does not change yielding. A deposit more than 32 epochs behind reverts with `sync required` and does not delegate. `epochs_behind` on `user` is the stored backlog; pending in that query includes at most 32 of those epochs, and those numbers are short only when the value is above 32.
 
 A slash of LUNA that is still delegated, including LUNA that is only queued, is split by the same percent. A slash after the undelegate is split across that batch as `amount × coins that came back ÷ the batch`. The first caller does not take a full payout. If nothing comes back, anyone can call `settle_shortfall` after one extra unbonding period. It writes the batch down to the coins on hand. It does not take an amount.
 
@@ -71,5 +73,15 @@ A slash of LUNA that is still delegated, including LUNA that is only queued, is 
 ```
 
 Nothing is staked until the first `deposit` with `uluna` attached. That deposit mints 1 share per uluna. There is no dead-share mint. A later deposit prices shares off the active book, which is the live delegation minus what is queued, after a slash has been split. A new deposit does not take principal or yield already earned. If that backing is fully slashed while shares still exist, new deposits revert. DeepState is earned only while that depositor's LUNA is still delegated: not before the deposit lands, and not after its batch undelegates.
+
+```json
+{ "deposit": {} }
+{ "withdraw": { "shares": "1000000" } }
+{ "process_queue": {} }
+{ "withdraw_unbonded": {} }
+{ "harvest": { "min_deepstate": "1000000" } }
+{ "claim": {} }
+{ "sync": {} }
+```
 
 Worked fee, using the same integers as the contract: 100 LUNA of rewards at 10% sends 10 LUNA to the treasury and buys DeepState with 90 LUNA. The batch queue, the reward snapshot, the 30-minute price, and the slash split are in the [contract README](contracts/deepstate-vault/README.md).
